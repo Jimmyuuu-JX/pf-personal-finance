@@ -29,18 +29,28 @@ npm run import -- private/seed.json private/CONTEXT.md
 
 ## AI 识别
 
-识别用兼容 OpenAI 接口的多模态模型，在 `.env` 里配置：
+识别用兼容 OpenAI 接口的模型，在 `.env` 里配置。模型名以各家控制台为准。
+
+只认文字的模型（如 DeepSeek）：图片先在本机或服务器上用 tesseract 转成文字再发送。Docker 镜像已内置；在 Mac 上预览需要先 `brew install tesseract tesseract-lang`。
+
+```sh
+AI_BASE_URL=https://api.deepseek.com
+AI_MODEL=deepseek-chat
+AI_IMAGES=ocr
+AI_API_KEY=你的 key
+```
+
+能看图的模型识别账单更准，把 `AI_IMAGES` 改成 `vision`：
 
 ```sh
 # 豆包（火山方舟）
 AI_BASE_URL=https://ark.cn-beijing.volces.com/api/v3
 # 或通义千问（阿里云百炼）
 # AI_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
-AI_API_KEY=你的 key
-AI_MODEL=控制台里能看图的模型名
+AI_IMAGES=vision
 ```
 
-扔进来的文字、图片和账户名、余额会发送给这家模型服务商。图片在手机上先压缩，很长的账单截图会自动切成几段。不配置 AI 也能用：首页「记余额」可以手动更新。
+扔进来的文字（OCR 模式下还有图片转出的文字）和账户名、余额会发送给模型服务商。图片在手机上先压缩，很长的账单截图会自动切成几段。不配置 AI 也能用：首页「记余额」可以手动更新。
 
 ## 在轻量服务器上运行
 

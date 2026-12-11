@@ -23,7 +23,10 @@ if (address.href !== address.origin + '/' || (!localOnly && (!secure || !passwor
 process.umask(0o077);
 mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 const auth = password ? createAuth({ authPath: join(dataDir, 'sessions.sqlite'), password, secure }) : null;
-const ai = createAi({ baseUrl: process.env.AI_BASE_URL, key: process.env.AI_API_KEY, model: process.env.AI_MODEL });
+const ai = createAi({
+  baseUrl: process.env.AI_BASE_URL, key: process.env.AI_API_KEY, model: process.env.AI_MODEL,
+  images: process.env.AI_IMAGES === 'ocr' ? 'ocr' : 'vision', ocrLanguages: process.env.LEDGER_OCR_LANG,
+});
 const store = openStore(join(dataDir, 'ledger.sqlite'));
 const now = () => today(zone);
 let running = 0;
@@ -215,7 +218,7 @@ createServer({ requestTimeout: 120_000 }, async (request, response) => {
       return send(response, 403, { error: '请从账本页面操作' });
     }
     if (request.method === 'GET' && path === '/api/session') {
-      return send(response, 200, { active, login: Boolean(auth), ai: Boolean(ai), today: now() });
+      return send(response, 200, { active, login: Boolean(auth), ai: Boolean(ai), ai_images: ai?.mode ?? null, today: now() });
     }
     if (request.method === 'POST' && path === '/api/login' && auth) {
       const data = await readJson(request);
