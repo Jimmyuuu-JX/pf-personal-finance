@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { copyFile, mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -18,8 +18,13 @@ async function availablePort() {
   return port;
 }
 
-function run(args, env) {
-  return spawn(process.execPath, args, { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+function run(args, env, input) {
+  const child = spawn(process.execPath, args, {
+    env: { ...process.env, ...env },
+    stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+  });
+  if (input) child.stdin.end(input);
+  return child;
 }
 
 async function stop(child) {
@@ -112,12 +117,39 @@ test('HTTPS 反代模式隔离账号，重启和备份恢复保留账本', { tim
     await start();
     assert.deepEqual((await call('ledger', { cookie: desktop })).json, ledger);
     await stop(server);
-    await mkdir(restore);
-    await copyFile(snapshot, join(restore, 'ledger.sqlite'));
+    const input = await readFile(snapshot);
+    const restoreEnv = { ...env, LEDGER_DATA_DIR: restore };
+    assert.deepEqual(await once(run(['restore.mjs'], restoreEnv, input), 'exit'), [0, null]);
+    assert.notEqual((await once(run(['restore.mjs'], restoreEnv, input), 'exit'))[0], 0);
     await start(restore);
     assert.equal((await call('ledger', { cookie: desktop })).status, 401);
     const reauth = (await add('login', { password })).cookie.split(';')[0];
     assert.deepEqual((await call('ledger', { cookie: reauth })).json, ledger);
+    const before = await call('dashboard?day=2026-12-12');
+    assert.equal(before.status, 401);
+    const other = { id: randomUUID(), name: '示例澳洲银行', currency: 'AUD', kind: 'asset', opening: '90' };
+    assert.equal((await add('accounts', other, reauth)).status, 200);
+    for (let i = 0; i < 41; i += 1) {
+      const item = { ...expense, id: randomUUID(), account: other.id, amount: '0.10' };
+      assert.equal((await add('entries', item, reauth)).status, 200);
+    }
+    const first = (await call('ledger?currency=AUD', { cookie: reauth })).json;
+    assert.equal(first.entries.length, 40);
+    assert.equal(first.next, first.entries.at(-1).id);
+    assert.equal((await add('void', { id: first.next }, reauth)).status, 200);
+    const second = (await call('ledger?currency=AUD&before=' + first.next, { cookie: reauth })).json;
+    assert.equal(second.entries.length, 1);
+    assert.equal(second.next, null);
+    assert(!first.entries.some(item => item.id === second.entries[0].id));
+    const dashboard = (await call('dashboard?day=2026-12-12', { cookie: reauth })).json;
+    assert.deepEqual(dashboard.monthly, [
+      { currency: 'AUD', kind: 'expense', category: '餐饮', amount: 400 },
+      { currency: 'CNY', kind: 'expense', category: '餐饮', amount: 8600 },
+    ]);
+    assert.equal(dashboard.recent.AUD.length, 5);
+    assert.equal(dashboard.accounts.find(item => item.id === other.id).balance, 8600);
+    assert.equal(dashboard.accounts.find(item => item.id === credit.id).balance, 0);
+    assert.equal(dashboard.accounts.find(item => item.id === account.id).balance, 41400);
   } finally {
     if (server) await stop(server);
     await rm(root, { recursive: true, force: true });

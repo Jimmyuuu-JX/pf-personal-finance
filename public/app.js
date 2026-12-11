@@ -1,5 +1,9 @@
 const byId = id => document.getElementById(id);
-const state = { accounts: [], entries: [], currency: 'CNY', ready: false };
+const state = {
+  accounts: [], monthly: [], recent: {}, entries: [], next: null,
+  currency: 'CNY', view: 'overview', ready: false,
+};
+let ledgerRequest = 0;
 const currencies = ['CNY', 'AUD'];
 const catalog = {
   expense: ['餐饮', '购物', '交通', '住房', '固定开销', '医疗', '娱乐', '其他'],
@@ -48,20 +52,44 @@ async function api(path, data) {
 }
 
 async function refresh() {
-  const ledger = await api('ledger');
-  Object.assign(state, ledger, { ready: true });
+  const dashboard = await api('dashboard?day=' + today());
+  Object.assign(state, dashboard, { ready: true });
   byId('load-error').hidden = true;
   render();
+  if (state.view === 'ledger') await loadEntries();
 }
 
-function balances() {
-  const totals = new Map(state.accounts.map(item => [item.id, item.opening]));
-  for (const item of state.entries) {
-    const delta = item.kind === 'income' ? item.amount : -item.amount;
-    totals.set(item.account_id, totals.get(item.account_id) + delta);
-    if (item.target_id) totals.set(item.target_id, totals.get(item.target_id) + item.amount);
+async function loadEntries(append = false) {
+  const current = ++ledgerRequest;
+  const more = byId('more-entries');
+  const errorBox = byId('ledger-error');
+  const args = new URLSearchParams({ currency: byId('ledger-currency').value });
+  errorBox.hidden = true;
+  if (append && state.next) args.set('before', state.next);
+  more.disabled = true;
+  try {
+    const page = await api('ledger?' + args);
+    if (current !== ledgerRequest) return;
+    state.entries = append ? [...state.entries, ...page.entries] : page.entries;
+    state.next = page.next;
+    renderEntries('entries', state.entries, true, page.accounts);
+    more.hidden = !state.next;
+  } catch (error) {
+    if (current !== ledgerRequest || !state.ready) return;
+    if (!append) {
+      byId('entries').replaceChildren();
+      state.entries = [];
+      state.next = null;
+    }
+    errorBox.textContent = error.message;
+    errorBox.hidden = false;
+    more.hidden = false;
+  } finally {
+    if (current === ledgerRequest) {
+      more.textContent = !errorBox.hidden && !state.next ? '重试' : '加载更多';
+      more.disabled = false;
+    }
   }
-  return totals;
 }
 
 function line(icon, title, detail, amount) {
@@ -74,15 +102,16 @@ function line(icon, title, detail, amount) {
   return { row, side };
 }
 
-function renderEntries(id, entries, editable = false) {
+function renderEntries(id, entries, editable = false, accounts = state.accounts) {
+  const lookup = new Map(accounts.map(item => [item.id, item]));
   const list = byId(id);
   if (!entries.length) {
     list.replaceChildren(empty('还没有流水。用「记一笔」添加。'));
     return;
   }
   list.replaceChildren(...entries.map(item => {
-    const source = account(item.account_id);
-    const target = account(item.target_id);
+    const source = lookup.get(item.account_id);
+    const target = lookup.get(item.target_id);
     const label = target ? source.name + ' → ' + target.name : source.name;
     const prefix = { income: '+', expense: '−', transfer: '' }[item.kind];
     const { row, side } = line(item.category.slice(0, 1), item.note || item.category,
@@ -109,33 +138,28 @@ function renderEntries(id, entries, editable = false) {
 }
 
 function render() {
-  const { currency, entries, accounts } = state;
+  const { currency, accounts } = state;
   const now = today();
-  const month = now.slice(0, 7);
   byId('period').textContent = now.slice(0, 4) + ' 年 ' + Number(now.slice(5, 7)) + ' 月';
   byId('code').textContent = currency;
-  const currencyEntries = entries.filter(item => account(item.account_id).currency === currency);
-  const monthly = currencyEntries.filter(item => item.day.startsWith(month) && item.day <= now);
-  const income = monthly.reduce((total, item) => total + (item.kind === 'income' ? item.amount : 0), 0);
+  let income = 0;
   const groups = new Map();
-  for (const item of monthly.filter(item => item.kind === 'expense')) {
-    groups.set(item.category, (groups.get(item.category) ?? 0) + item.amount);
+  for (const item of state.monthly.filter(item => item.currency === currency)) {
+    if (item.kind === 'income') income += item.amount;
+    else groups.set(item.category, item.amount);
   }
   const expense = [...groups.values()].reduce((sum, amount) => sum + amount, 0);
-  const totals = balances();
   let assetBalance = 0;
   let cardDebt = 0;
   for (const item of accounts.filter(item => item.currency === currency)) {
-    if (item.kind === 'asset') assetBalance += totals.get(item.id);
-    else cardDebt += Math.max(0, -totals.get(item.id));
+    if (item.kind === 'asset') assetBalance += item.balance;
+    else cardDebt += Math.max(0, -item.balance);
   }
   byId('expense').textContent = money(expense, currency);
   byId('income').textContent = money(income, currency);
   byId('balance').textContent = money(assetBalance, currency);
   byId('debt').textContent = money(cardDebt, currency);
-  renderEntries('recent', currencyEntries.slice(0, 5));
-  const selected = byId('ledger-currency').value;
-  renderEntries('entries', entries.filter(item => !selected || account(item.account_id).currency === selected), true);
+  renderEntries('recent', state.recent[currency]);
 
   const bars = [...groups].sort((a, b) => b[1] - a[1]).map(([name, amount]) => {
     const row = element('li', 'category');
@@ -151,7 +175,7 @@ function render() {
   byId('categories').replaceChildren(...(bars.length ? bars : [empty('本月还没有支出。')]));
 
   const rows = accounts.map(item => {
-    const total = totals.get(item.id);
+    const total = item.balance;
     const detail = item.kind === 'asset' ? '资产账户' : total > 0 ? '信用卡溢缴' : '信用卡待还';
     return line(item.currency === 'CNY' ? '¥' : 'A$', item.name,
       item.currency + ' · ' + detail, money(item.kind === 'card' ? Math.abs(total) : total, item.currency)).row;
@@ -160,6 +184,8 @@ function render() {
 }
 
 function navigate(view) {
+  state.view = view;
+  if (view === 'ledger' && state.ready) loadEntries();
   for (const page of ['overview', 'ledger', 'accounts']) byId(page).hidden = view !== page;
   for (const button of document.querySelectorAll('.dock [data-nav]')) {
     if (button.dataset.nav === view) button.setAttribute('aria-current', 'page');
@@ -292,7 +318,8 @@ for (const dialog of document.querySelectorAll('dialog')) {
 
 byId('new-entry').addEventListener('click', showEntry);
 byId('new-account').addEventListener('click', () => state.ready ? showAccount() : toast('账本尚未加载'));
-byId('ledger-currency').addEventListener('change', () => { if (state.ready) render(); });
+byId('ledger-currency').addEventListener('change', () => { if (state.ready) loadEntries(); });
+byId('more-entries').addEventListener('click', () => loadEntries(Boolean(state.next)));
 fields(entryForm).kind.addEventListener('change', contextFields);
 fields(entryForm).account.addEventListener('change', contextFields);
 fields(accountForm).kind.addEventListener('change', () => {
@@ -326,6 +353,11 @@ if (matchMedia('(display-mode: standalone)').matches || navigator.standalone) by
 navigator.serviceWorker?.register('/sw.js').catch(() => {});
 function showLogin() {
   state.ready = false;
+  ledgerRequest += 1;
+  state.recent = {};
+  state.monthly = [];
+  state.next = null;
+  state.view = 'overview';
   state.accounts = [];
   state.entries = [];
   for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();

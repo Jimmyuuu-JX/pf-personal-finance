@@ -1,6 +1,6 @@
 # 口袋账本
 
-个人记账网页，手机浏览器可添加到主屏幕。账户和流水存在服务器的 SQLite 中。用人民币或澳元查看收支、资产账户余额和信用卡待还。
+个人记账网页，手机浏览器可添加到主屏幕。账户和流水存在服务器的 SQLite 中。部署只需要一个应用容器，沿用服务器的 HTTPS 反向代理。用人民币或澳元查看收支、资产账户余额和信用卡待还。
 
 ## 在 Mac 上预览
 
@@ -43,12 +43,19 @@ location / {
 npm run backup -- /path/to/ledger-backup.sqlite
 ```
 
-Compose 部署可在线生成副本，再取回到服务器的备份目录。将备份加密后复制到另一台设备或备份存储。
+Compose 部署可在线生成一个 SQLite 备份文件。将它加密后复制到另一台设备或备份存储。
 
 ```sh
-docker compose exec -T ledger node backup.mjs /tmp/ledger-backup.sqlite
-docker compose cp ledger:/tmp/ledger-backup.sqlite ./ledger-backup.sqlite
-docker compose exec -T ledger rm /tmp/ledger-backup.sqlite
+snapshot="ledger-$(date -u +%Y%m%dT%H%M%SZ).sqlite"
+(umask 077; set -C; docker compose exec -T ledger node backup.mjs --stdout > "$snapshot")
 ```
 
-换机时，在新机器用相同项目名创建 Compose 容器和数据卷，保持账本容器停止。把备份复制到卷中，命名为 `ledger.sqlite`，所有者 UID 和 GID 为 1000，文件权限为 `0600`。新机器的 `.env` 可以沿用原哈希或生成新凭据。先核对恢复后的账户和最近流水，再停旧机的写入、恢复最后一份备份并切换域名。迁移后重新登录。
+换机时，将源码、服务器的 `.env` 和最新的 SQLite 备份复制到新机器。在新机器的项目目录用一个空的数据卷恢复：
+
+```sh
+docker compose build ledger
+docker compose run --rm -T --no-deps ledger node restore.mjs < ledger-backup.sqlite
+docker compose up -d --no-build
+```
+
+恢复命令会校验备份并拒绝覆盖已有账本。迁移演练可在另一个 Compose 项目名下使用独立数据卷。正式切换前暂停旧机的写入，取最后一份备份，在新机恢复后核对账户和流水，再切换域名。会话在新机器重新登录。

@@ -6,7 +6,7 @@ RUN apt-get update \
     && install -d -m 700 -o node -g node /data
 
 WORKDIR /app
-COPY package.json server.mjs auth.mjs drafts.mjs backup.mjs ./
+COPY package.json server.mjs auth.mjs drafts.mjs backup.mjs restore.mjs ./
 COPY public/ ./public/
 
 USER node

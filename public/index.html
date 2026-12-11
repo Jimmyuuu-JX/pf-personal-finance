@@ -66,7 +66,11 @@
 
       <section id="ledger" hidden aria-labelledby="ledger-title">
         <div class="heading"><h1 id="ledger-title">流水</h1><label class="filter">币种 <select id="ledger-currency"><option value="">全部</option><option>CNY</option><option>AUD</option></select></label></div>
-        <section class="panel"><ul id="entries" class="items"></ul></section>
+        <section class="panel">
+          <ul id="entries" class="items"></ul>
+          <p class="error" id="ledger-error" role="alert" hidden></p>
+          <button class="quiet" id="more-entries" type="button" hidden>加载更多</button>
+        </section>
       </section>
 
       <section id="accounts" hidden aria-labelledby="accounts-title">

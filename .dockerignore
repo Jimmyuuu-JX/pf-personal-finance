@@ -7,3 +7,4 @@
 !backup.mjs
 !public
 !public/**
+!restore.mjs

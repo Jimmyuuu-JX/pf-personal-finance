@@ -42,11 +42,34 @@ db.exec(`
     CHECK((kind = 'transfer' AND target_id IS NOT NULL AND account_id <> target_id)
       OR (kind <> 'transfer' AND target_id IS NULL))
   ) STRICT;
+  CREATE INDEX IF NOT EXISTS entries_active_day ON entries(day DESC) WHERE voided = 0;
 `);
 const findAccount = db.prepare('SELECT * FROM accounts WHERE id = ?');
 const findEntry = db.prepare('SELECT * FROM entries WHERE id = ?');
 const selectAccounts = db.prepare('SELECT * FROM accounts ORDER BY rowid');
-const selectEntries = db.prepare('SELECT * FROM entries WHERE voided = 0 ORDER BY day DESC, rowid DESC');
+const pageSize = 40;
+const findCursor = db.prepare('SELECT day, rowid AS position FROM entries WHERE id = ?');
+const selectPage = db.prepare(`SELECT e.* FROM entries e JOIN accounts a ON a.id = e.account_id
+  WHERE e.voided = 0 AND (:currency = '' OR a.currency = :currency)
+    AND (:day IS NULL OR e.day <= :day)
+    AND (:day IS NULL OR e.day <> :day OR e.rowid < :position)
+  ORDER BY e.day DESC, e.rowid DESC LIMIT :limit`);
+const selectRecent = db.prepare(`SELECT e.* FROM entries e JOIN accounts a ON a.id = e.account_id
+  WHERE e.voided = 0 AND a.currency = ? ORDER BY e.day DESC, e.rowid DESC LIMIT 5`);
+const selectMonthly = db.prepare(`SELECT a.currency, e.kind, e.category, SUM(e.amount) AS amount
+  FROM entries e JOIN accounts a ON a.id = e.account_id
+  WHERE e.voided = 0 AND e.kind <> 'transfer' AND e.day BETWEEN ? AND ?
+  GROUP BY a.currency, e.kind, e.category`);
+const selectBalances = db.prepare(`WITH movements AS (
+  SELECT account_id AS id, SUM(CASE kind WHEN 'income' THEN amount ELSE -amount END) AS delta
+    FROM entries WHERE voided = 0 GROUP BY account_id
+  UNION ALL
+  SELECT target_id, SUM(amount) FROM entries WHERE voided = 0 AND target_id IS NOT NULL GROUP BY target_id
+), balances AS (
+  SELECT id, SUM(delta) AS delta FROM movements GROUP BY id
+)
+SELECT a.*, a.opening + COALESCE(b.delta, 0) AS balance
+FROM accounts a LEFT JOIN balances b ON a.id = b.id ORDER BY a.rowid`);
 const insertAccount = db.prepare('INSERT INTO accounts VALUES (:id, :name, :currency, :kind, :opening)');
 const insertEntry = db.prepare(`INSERT INTO entries (id, account_id, target_id, kind, amount, day, category, note)
   VALUES (:id, :account_id, :target_id, :kind, :amount, :day, :category, :note)`);
@@ -162,6 +185,28 @@ async function runOcr(request, response) {
   }
 }
 
+function readLedger(query) {
+  const currency = query.get('currency') ?? '';
+  requireInput(['', 'CNY', 'AUD'].includes(currency), '请选择币种');
+  const before = query.get('before');
+  const cursor = before === null ? null : findCursor.get(uuid(before));
+  requireInput(before === null || cursor, '流水位置无效，请重新加载');
+  const entries = selectPage.all({
+    currency, day: cursor?.day ?? null, position: cursor?.position ?? 0, limit: pageSize + 1,
+  });
+  const items = entries.slice(0, pageSize);
+  return { accounts: selectAccounts.all(), entries: items, next: entries.length > pageSize ? items.at(-1).id : null };
+}
+
+function readDashboard(query) {
+  const day = localDate(query.get('day'));
+  return {
+    accounts: selectBalances.all(),
+    monthly: selectMonthly.all(day.slice(0, 8) + '01', day),
+    recent: { CNY: selectRecent.all('CNY'), AUD: selectRecent.all('AUD') },
+  };
+}
+
 function saveAccount(data) {
   const id = uuid(data.id);
   const name = shortText(data.name, 32);
@@ -211,7 +256,7 @@ createServer({ requestTimeout: 40_000 }, async (request, response) => {
   if (request.headers.host !== address.host) return send(response, 403, { error: '请使用账本配置的域名' });
 
   try {
-    const path = new URL(request.url, address).pathname;
+    const { pathname: path, searchParams } = new URL(request.url, address);
     const active = !auth || auth.active(request);
     if (request.method === 'GET' && Object.hasOwn(assets, path)) {
       const [file, type] = assets[path];
@@ -231,9 +276,8 @@ createServer({ requestTimeout: 40_000 }, async (request, response) => {
       return send(response, status, { error: status === 429 ? '尝试过于频繁，请稍后再试' : '密码不正确' });
     }
     if (!active && path.startsWith('/api/')) return send(response, 401, { error: '请先登录账本' });
-    if (request.method === 'GET' && path === '/api/ledger') {
-      return send(response, 200, { accounts: selectAccounts.all(), entries: selectEntries.all() });
-    }
+    if (request.method === 'GET' && path === '/api/ledger') return send(response, 200, readLedger(searchParams));
+    if (request.method === 'GET' && path === '/api/dashboard') return send(response, 200, readDashboard(searchParams));
     if (request.method === 'POST') {
       if (path === '/api/logout' && auth) {
         auth.logout(request, response);
