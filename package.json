@@ -1,0 +1,14 @@
+{
+  "name": "pocket-ledger",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.16"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.mjs",
+    "backup": "node --env-file-if-exists=.env backup.mjs",
+    "credentials": "node credentials.mjs",
+    "test": "node --test"
+  }
+}

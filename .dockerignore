@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!package.json
+!server.mjs
+!auth.mjs
+!drafts.mjs
+!backup.mjs
+!public
+!public/**
