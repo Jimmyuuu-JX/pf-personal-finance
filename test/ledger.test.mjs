@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { request as httpRequest } from 'node:http';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,7 +18,7 @@ async function availablePort() {
 }
 
 function run(args, env, input) {
-  const child = spawn(process.execPath, args, {
+  const child = spawn(process.execPath, ['--no-warnings', ...args], {
     env: { ...process.env, ...env },
     stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
@@ -34,20 +33,20 @@ async function stop(child) {
   await exited;
 }
 
-function request(port, host, path, { cookie, json, origin = 'https://' + host, method = json ? 'POST' : 'GET' } = {}) {
+function request(port, host, path, { cookie, json, origin = 'https://' + host } = {}) {
   return new Promise((resolve, reject) => {
     const body = json && JSON.stringify(json);
     const headers = { Host: host };
     if (cookie) headers.Cookie = cookie;
     if (body) Object.assign(headers, { Origin: origin, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
-    const outgoing = httpRequest({ host: '127.0.0.1', port, path, method, headers }, incoming => {
+    const outgoing = httpRequest({ host: '127.0.0.1', port, path, method: json ? 'POST' : 'GET', headers }, incoming => {
       const chunks = [];
       incoming.on('data', part => chunks.push(part));
       incoming.on('end', () => {
-        try {
-          resolve({ status: incoming.statusCode, cookie: incoming.headers['set-cookie']?.[0],
-            json: JSON.parse(Buffer.concat(chunks)) });
-        } catch (error) { reject(error); }
+        const raw = Buffer.concat(chunks);
+        let parsed = null;
+        try { parsed = JSON.parse(raw); } catch {}
+        resolve({ status: incoming.statusCode, cookie: incoming.headers['set-cookie']?.[0], json: parsed, raw });
       });
       incoming.on('error', reject);
     });
@@ -56,102 +55,169 @@ function request(port, host, path, { cookie, json, origin = 'https://' + host, m
   });
 }
 
-test('HTTPS 反代模式隔离账号，重启和备份恢复保留账本', { timeout: 22000 }, async () => {
-  const root = await mkdtemp(join(tmpdir(), 'pf-test-'));
-  const source = join(root, 'source');
-  const restore = join(root, 'restore');
-  const snapshot = join(root, 'copy.sqlite');
+// 假的 OpenAI 兼容接口：按收到的账户列表返回一组固定的识别结果。
+function fakeAi() {
+  const seen = [];
+  const server = createHttpServer(async (incoming, outgoing) => {
+    const chunks = [];
+    for await (const part of incoming) chunks.push(part);
+    const body = JSON.parse(Buffer.concat(chunks));
+    const [textPart, ...imageParts] = body.messages[1].content;
+    const context = JSON.parse(textPart.text);
+    seen.push({ auth: incoming.headers.authorization, model: body.model, images: imageParts.length, context });
+    const alipay = context.accounts.find(account => account.name === '支付宝');
+    const content = context.text.includes('坏掉') ? '我不知道' : JSON.stringify({
+      summary: '11 月工资条和一份账单',
+      actions: [
+        { type: 'balances', day: null, items: [
+          { account: alipay.id, name: '支付宝', currency: 'CNY', kind: 'cash', amount: '30,000' },
+          { account: null, name: '招行信用卡', currency: 'CNY', kind: 'card', amount: '1200' },
+        ] },
+        { type: 'payslip', kind: 'salary', month: '2026-11', paid_on: '2026-12-10', gross: '20000', base: '16000',
+          performance: '4000', incentive: null, overtime: null, social: '3000', special_cum: null, tax: '360', net: '16640' },
+        { type: 'card_bill', card: null, items: [
+          { day: '2026-12-01', merchant: '超市', amount: '88.50', currency: 'CNY', category: '餐饮', one_off: false },
+          { day: '2026-12-02', merchant: '冰箱', amount: '3000', currency: 'CNY', category: '家电', one_off: true },
+          { day: 'bad', merchant: '无效行', amount: '1', currency: 'CNY', category: '其他', one_off: false },
+        ] },
+        { type: 'todo', action: 'add', title: '核对冰箱发票', due: null },
+        { type: 'mystery' },
+      ],
+    });
+    outgoing.writeHead(200, { 'Content-Type': 'application/json' });
+    outgoing.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  return { server, seen };
+}
+
+test('扔进来识别、确认入账、去重、上下文包、备份恢复', { timeout: 30000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ledger-test-'));
+  const ai = fakeAi();
+  ai.server.listen(0, '127.0.0.1');
+  await once(ai.server, 'listening');
   const port = await availablePort();
-  const host = 'finance.test';
-  const password = 'integration-test-only';
+  const host = 'finance.example.com';
+  const password = 'correct horse battery';
   const env = {
-    LEDGER_PORT: String(port), LEDGER_PUBLIC_URL: 'https://' + host,
-    LEDGER_BIND: '127.0.0.1', LEDGER_PASSWORD_HASH: await passwordHash(password),
-    LEDGER_DATA_DIR: source, DEEPSEEK_API_KEY: '', LEDGER_OCR_LANG: '',
+    LEDGER_PORT: String(port), LEDGER_BIND: '127.0.0.1', LEDGER_DATA_DIR: join(dir, 'data'),
+    LEDGER_PUBLIC_URL: 'https://' + host, LEDGER_PASSWORD_HASH: await passwordHash(password),
+    AI_BASE_URL: `http://127.0.0.1:${ai.server.address().port}/v1/`, AI_API_KEY: 'test-key', AI_MODEL: 'vision-test',
   };
-  let server;
-  try {
-    async function start(dataDir = source) {
-      server = run(['server.mjs'], { ...env, LEDGER_DATA_DIR: dataDir });
-      await Promise.race([
-        once(server.stdout, 'data'),
-        once(server, 'exit').then(([code]) => { throw new Error('账本启动失败 ' + code); }),
-      ]);
+  let server = run(['server.mjs'], env);
+  const ready = async () => {
+    for (let i = 0; i < 50; i += 1) {
+      try { return await request(port, host, '/api/session'); } catch { await new Promise(r => setTimeout(r, 100)); }
     }
-    const call = (path, options) => request(port, host, '/api/' + path, options);
-    const add = (path, json, cookie) => call(path, { json, cookie });
-    await start();
-    assert.equal((await call('ledger')).status, 401);
-    const account = { id: randomUUID(), name: '示例余额宝', currency: 'CNY', kind: 'asset', opening: '500' };
-    assert.equal((await add('accounts', account)).status, 401);
-    assert.equal((await add('login', { password: 'wrong' })).status, 401);
-    const denied = await call('login', { json: { password }, origin: 'https://other.test' });
-    assert.equal(denied.status, 403);
+    throw new Error('server did not start');
+  };
+  try {
+    assert.equal((await ready()).json.ai, true);
+    assert.equal((await request(port, host, '/api/dashboard')).status, 401);
+    assert.equal((await request(port, host, '/api/login', { json: { password: 'nope' } })).status, 401);
+    const login = await request(port, host, '/api/login', { json: { password } });
+    assert.equal(login.status, 200);
+    const cookie = login.cookie.split(';')[0];
+    const get = path => request(port, host, path, { cookie }).then(response => response.json);
+    const post = (path, json, origin) => request(port, host, path, { cookie, json, origin });
+    assert.equal((await post('/api/accounts', { name: '支付宝', currency: 'CNY', kind: 'cash' }, 'https://evil.example')).status, 403);
 
-    const login1 = await add('login', { password });
-    assert.equal(login1.status, 200);
-    assert.match(login1.cookie, /^__Host-ledger=[a-f0-9]{64}; Max-Age=604800; Path=\/; HttpOnly; SameSite=Strict; Secure$/);
-    const phone = login1.cookie.split(';')[0];
-    const desktop = (await add('login', { password })).cookie.split(';')[0];
-    assert.notEqual(phone, desktop);
-    assert.equal((await add('accounts', account, phone)).status, 200);
-    const credit = { id: randomUUID(), name: '示例信用卡', currency: 'CNY', kind: 'card', opening: '0' };
-    assert.equal((await add('accounts', credit, desktop)).status, 200);
-    const expense = { id: randomUUID(), account: credit.id, amount: '86', day: '2026-12-12', kind: 'expense', category: '餐饮', note: '示例午餐' };
-    assert.equal((await add('entries', expense, phone)).status, 200);
-    assert.equal((await add('entries', expense, phone)).status, 200);
-    assert.equal((await add('entries', { ...expense, id: randomUUID(), amount: 'Infinity' }, phone)).status, 400);
-    assert.equal((await add('entries', { ...expense, id: randomUUID(), kind: 'transfer', account: account.id, target: credit.id }, phone)).status, 200);
-    const ledger = (await call('ledger', { cookie: desktop })).json;
-    assert.equal(ledger.accounts.length, 2);
-    assert.equal(ledger.entries.length, 2);
-    assert.deepEqual((await call('ledger', { cookie: phone })).json, ledger);
-    assert.equal((await add('draft', { text: '午餐 20' }, phone)).status, 503);
-    assert.equal((await add('logout', {}, phone)).status, 200);
-    assert.equal((await call('ledger', { cookie: phone })).status, 401);
-    assert.equal((await call('ledger', { cookie: desktop })).status, 200);
+    for (const account of [['支付宝', 'CNY', 'cash'], ['基金', 'CNY', 'invest'], ['澳币', 'AUD', 'cash']]) {
+      assert.equal((await post('/api/accounts', { name: account[0], currency: account[1], kind: account[2] })).status, 200);
+    }
+    const accounts = (await get('/api/more')).accounts;
+    const id = name => accounts.find(account => account.name === name).id;
+    assert.equal((await post('/api/snapshots', { day: '2026-11-01', items: [
+      { account: id('支付宝'), amount: '20000' }, { account: id('基金'), amount: '1000' }, { account: id('澳币'), amount: '100' }] })).status, 200);
 
-    const backup = run(['backup.mjs', snapshot], env);
+    const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString('base64');
+    const dropped = await post('/api/inbox', { text: '发工资了', images: [{ mime: 'image/png', data: png }] });
+    assert.equal(dropped.status, 200);
+    let doc;
+    for (let i = 0; i < 50; i += 1) {
+      doc = await get('/api/docs/' + dropped.json.id);
+      if (doc.status !== 'processing') break;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    assert.equal(doc.status, 'pending');
+    assert.equal(ai.seen[0].auth, 'Bearer test-key');
+    assert.equal(ai.seen[0].model, 'vision-test');
+    assert.equal(ai.seen[0].images, 1);
+    assert.deepEqual(doc.result.actions.map(action => action.type), ['balances', 'payslip', 'card_bill', 'todo']);
+    const [balances, payslip, bill] = doc.result.actions;
+    assert.equal(balances.items[0].amount, '30000.00');
+    assert.equal(balances.items[0].previous, '20000.00');
+    assert.equal(balances.items[1].account, null);
+    assert.equal(payslip.check.expected_tax, '360.00');
+    assert.equal(payslip.check.difference, '0.00');
+    assert.equal(bill.items.length, 2);
+    assert.equal(bill.items[1].category, '其他');
+
+    payslip.net = '16650';
+    const confirmed = await post('/api/docs/confirm', { id: doc.id, actions: doc.result.actions });
+    assert.equal(confirmed.status, 200, JSON.stringify(confirmed.json));
+    assert.equal(confirmed.json.done.length, 4);
+    assert.equal((await post('/api/docs/confirm', { id: doc.id, actions: [] })).status, 400);
+
+    const more = await get('/api/more');
+    const card = more.accounts.find(account => account.name === '招行信用卡');
+    assert.equal(card.kind, 'card');
+    assert.equal(card.balance, -120000);
+    assert.equal(more.todos.length, 1);
+
+    const dashboard = await get('/api/dashboard');
+    assert.equal(dashboard.emergency.current, 3000000 - 120000);
+    const details = await get('/api/details');
+    assert.equal(details.payslips[0].tax, 36000);
+    assert.equal(details.payslips[0].net - details.payslips[0].expected_net, 1000);
+    assert.deepEqual(details.one_offs.map(item => [item.item, item.amount]), [['冰箱', 300000]]);
+    assert.equal(details.card.reduce((sum, row) => sum + row.amount, 0), 308850);
+
+    const again = await post('/api/inbox', { text: '同一份账单' });
+    for (let i = 0; i < 50; i += 1) {
+      doc = await get('/api/docs/' + again.json.id);
+      if (doc.status !== 'processing') break;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    const repeatBill = doc.result.actions.find(action => action.type === 'card_bill');
+    assert.equal(repeatBill.card, card.id);
+    assert.equal(repeatBill.duplicates, 2);
+    const repeat = await post('/api/docs/confirm', { id: doc.id, actions: [repeatBill] });
+    assert.match(repeat.json.done[0], /跳过重复 2 笔/);
+
+    const broken = await post('/api/inbox', { text: '坏掉的' });
+    for (let i = 0; i < 50; i += 1) {
+      doc = await get('/api/docs/' + broken.json.id);
+      if (doc.status !== 'processing') break;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    assert.equal(doc.status, 'failed');
+
+    const image = await request(port, host, '/api/files/' + (await get('/api/docs/' + dropped.json.id)).files[0], { cookie });
+    assert.equal(image.raw.toString('base64'), png);
+
+    const context = (await get('/api/context')).text;
+    assert.match(context, /招行信用卡/);
+    assert.match(context, /冰箱/);
+    assert.match(context, /核对冰箱发票/);
+
+    const backup = run(['backup.mjs', '--stdout'], env);
+    const chunks = [];
+    backup.stdout.on('data', part => chunks.push(part));
     assert.deepEqual(await once(backup, 'exit'), [0, null]);
     await stop(server);
-    await start();
-    assert.deepEqual((await call('ledger', { cookie: desktop })).json, ledger);
-    await stop(server);
-    const input = await readFile(snapshot);
-    const restoreEnv = { ...env, LEDGER_DATA_DIR: restore };
-    assert.deepEqual(await once(run(['restore.mjs'], restoreEnv, input), 'exit'), [0, null]);
-    assert.notEqual((await once(run(['restore.mjs'], restoreEnv, input), 'exit'))[0], 0);
-    await start(restore);
-    assert.equal((await call('ledger', { cookie: desktop })).status, 401);
-    const reauth = (await add('login', { password })).cookie.split(';')[0];
-    assert.deepEqual((await call('ledger', { cookie: reauth })).json, ledger);
-    const before = await call('dashboard?day=2026-12-12');
-    assert.equal(before.status, 401);
-    const other = { id: randomUUID(), name: '示例澳洲银行', currency: 'AUD', kind: 'asset', opening: '90' };
-    assert.equal((await add('accounts', other, reauth)).status, 200);
-    for (let i = 0; i < 41; i += 1) {
-      const item = { ...expense, id: randomUUID(), account: other.id, amount: '0.10' };
-      assert.equal((await add('entries', item, reauth)).status, 200);
-    }
-    const first = (await call('ledger?currency=AUD', { cookie: reauth })).json;
-    assert.equal(first.entries.length, 40);
-    assert.equal(first.next, first.entries.at(-1).id);
-    assert.equal((await add('void', { id: first.next }, reauth)).status, 200);
-    const second = (await call('ledger?currency=AUD&before=' + first.next, { cookie: reauth })).json;
-    assert.equal(second.entries.length, 1);
-    assert.equal(second.next, null);
-    assert(!first.entries.some(item => item.id === second.entries[0].id));
-    const dashboard = (await call('dashboard?day=2026-12-12', { cookie: reauth })).json;
-    assert.deepEqual(dashboard.monthly, [
-      { currency: 'AUD', kind: 'expense', category: '餐饮', amount: 400 },
-      { currency: 'CNY', kind: 'expense', category: '餐饮', amount: 8600 },
-    ]);
-    assert.equal(dashboard.recent.AUD.length, 5);
-    assert.equal(dashboard.accounts.find(item => item.id === other.id).balance, 8600);
-    assert.equal(dashboard.accounts.find(item => item.id === credit.id).balance, 0);
-    assert.equal(dashboard.accounts.find(item => item.id === account.id).balance, 41400);
+    const restoreEnv = { ...env, LEDGER_DATA_DIR: join(dir, 'restored') };
+    assert.deepEqual(await once(run(['restore.mjs'], restoreEnv, Buffer.concat(chunks)), 'exit'), [0, null]);
+    assert.notEqual((await once(run(['restore.mjs'], restoreEnv, Buffer.concat(chunks)), 'exit'))[0], 0);
+    server = run(['server.mjs'], restoreEnv);
+    await ready();
+    const relogin = await request(port, host, '/api/login', { json: { password } });
+    const restored = await request(port, host, '/api/context', { cookie: relogin.cookie.split(';')[0] });
+    assert.equal(restored.json.text.replace(/截至 \S+/, ''), context.replace(/截至 \S+/, ''));
+    const backups = await readFile(join(dir, 'data', 'backups', (await import('node:fs')).readdirSync(join(dir, 'data', 'backups'))[0]));
+    assert.ok(backups.length > 0);
   } finally {
-    if (server) await stop(server);
-    await rm(root, { recursive: true, force: true });
+    await stop(server);
+    ai.server.close();
+    await rm(dir, { recursive: true, force: true });
   }
 });

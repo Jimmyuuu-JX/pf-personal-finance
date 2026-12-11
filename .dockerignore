@@ -1,10 +1,7 @@
 **
 !Dockerfile
 !package.json
-!server.mjs
-!auth.mjs
-!drafts.mjs
-!backup.mjs
+!*.mjs
 !public
 !public/**
-!restore.mjs
+test

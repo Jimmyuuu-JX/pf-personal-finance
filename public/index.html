@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#f4f3ee">
   <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="口袋账本">
   <title>口袋账本</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/icons/apple.png">
@@ -22,122 +23,225 @@
       <button class="primary submit" type="submit">登录</button>
     </form>
   </section>
-  <p id="startup-error" class="startup-error error" role="alert" hidden>无法连接账本，请刷新重试。</p>
+  <p id="startup-error" class="startup-error error" role="alert" hidden>连不上账本，请刷新重试。</p>
+
   <div class="shell" id="workspace" hidden>
-    <header class="header">
-      <a class="brand" href="/" aria-label="口袋账本首页"><img src="/icons/192.png" alt="" width="36" height="36">口袋账本</a>
-      <div class="header-actions">
-        <button class="quiet" id="install" type="button">添加到主屏幕</button>
-        <button class="quiet" id="logout" type="button" hidden>退出</button>
-      </div>
-    </header>
-
     <main>
-      <section id="overview" aria-labelledby="home-title">
-        <div class="heading">
-          <div><p class="eyebrow" id="period"></p><h1 id="home-title">财务总览</h1></div>
-          <fieldset class="switch" aria-label="看板币种">
-            <button type="button" data-currency="CNY" aria-pressed="true">人民币</button>
-            <button type="button" data-currency="AUD" aria-pressed="false">澳元</button>
-          </fieldset>
-        </div>
-        <div class="summary">
-          <article class="hero">
-            <p>本月支出</p>
-            <strong id="expense">—</strong>
-            <div class="hero-bottom"><span>本月收入 <b id="income">—</b></span><span id="code">CNY</span></div>
+      <section id="home" aria-labelledby="home-title">
+        <header class="top">
+          <div><p class="eyebrow" id="today-label"></p><h1 id="home-title">口袋账本</h1></div>
+          <button class="quiet" id="copy-context" type="button">复制给 AI</button>
+        </header>
+        <button class="nudge" id="nudge" type="button" hidden></button>
+        <button class="nudge pending" id="pending-banner" type="button" hidden></button>
+        <article class="hero">
+          <p>净资产</p>
+          <strong id="net">—</strong>
+          <div class="hero-bottom"><span id="net-note"></span><button class="hero-action" id="open-snapshot" type="button">记余额</button></div>
+        </article>
+        <div class="pair">
+          <article class="stat">
+            <p>日常花销</p>
+            <strong id="spend">—</strong>
+            <small id="spend-note"></small>
           </article>
-          <div class="balance-pair">
-            <article class="stat"><p>资产账户余额</p><strong id="balance">—</strong></article>
-            <article class="stat"><p>信用卡待还</p><strong id="debt">—</strong></article>
-          </div>
+          <article class="stat">
+            <p>应急金</p>
+            <strong id="ef">—</strong>
+            <div class="progress" role="progressbar" id="ef-progress" aria-valuemin="0" aria-valuemax="100"><span id="ef-bar"></span></div>
+            <small id="ef-note"></small>
+          </article>
         </div>
-        <div class="panels">
-          <section class="panel">
-            <div class="panel-head"><h2>最近流水</h2><button class="text-action" data-nav="ledger">查看全部</button></div>
-            <ul id="recent" class="items"></ul>
-          </section>
-          <section class="panel">
-            <div class="panel-head"><h2>本月支出分类</h2></div>
-            <ul id="categories" class="items categories"></ul>
-          </section>
-        </div>
-      </section>
-
-      <section id="ledger" hidden aria-labelledby="ledger-title">
-        <div class="heading"><h1 id="ledger-title">流水</h1><label class="filter">币种 <select id="ledger-currency"><option value="">全部</option><option>CNY</option><option>AUD</option></select></label></div>
         <section class="panel">
-          <ul id="entries" class="items"></ul>
-          <p class="error" id="ledger-error" role="alert" hidden></p>
-          <button class="quiet" id="more-entries" type="button" hidden>加载更多</button>
+          <div class="panel-head"><h2>接下来</h2><button class="text-action" type="button" data-nav="more" id="all-todos">全部</button></div>
+          <ul id="next-todos" class="items"></ul>
         </section>
       </section>
 
-      <section id="accounts" hidden aria-labelledby="accounts-title">
-        <div class="heading"><h1 id="accounts-title">账户</h1><button class="quiet" id="new-account" type="button">新增账户</button></div>
-        <section class="panel"><ul id="account-list" class="items"></ul></section>
+      <section id="details" hidden aria-labelledby="details-title">
+        <header class="top"><h1 id="details-title">明细</h1></header>
+        <section class="panel">
+          <div class="panel-head"><h2>净资产走势</h2></div>
+          <div id="trend" class="chart"></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>每段花销</h2></div>
+          <p class="help">按快照倒推：上次净资产 ＋ 期间到手收入 − 本次净资产。含房租和澳币花销。</p>
+          <ul id="periods" class="items"></ul>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>一次性支出</h2><button class="text-action" type="button" id="add-oneoff">添加</button></div>
+          <ul id="oneoffs" class="items"></ul>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>工资条</h2></div>
+          <ul id="payslips" class="items"></ul>
+        </section>
+        <section class="panel" id="card-panel" hidden>
+          <div class="panel-head"><h2>信用卡账单分类</h2><select id="card-month" aria-label="账单月份"></select></div>
+          <ul id="card-cats" class="items"></ul>
+        </section>
       </section>
-      <p id="load-error" class="error" role="alert" hidden></p>
+
+      <section id="archive" hidden aria-labelledby="archive-title">
+        <header class="top"><h1 id="archive-title">归档</h1></header>
+        <p class="help lead">扔进来的工资条、账单、截图和文字都在这里。</p>
+        <ul id="docs" class="docs"></ul>
+      </section>
+
+      <section id="more" hidden aria-labelledby="more-title">
+        <header class="top"><h1 id="more-title">更多</h1></header>
+        <section class="panel">
+          <div class="panel-head"><h2>待办</h2></div>
+          <ul id="todo-list" class="items"></ul>
+          <form id="todo-form" class="inline-form">
+            <input name="title" maxlength="60" placeholder="新增待办" aria-label="待办内容" required>
+            <div class="form-row">
+              <input name="due" type="date" aria-label="日期">
+              <select name="repeat" aria-label="重复"><option value="">不重复</option><option value="monthly">每月</option><option value="quarterly">每季度</option><option value="yearly">每年</option></select>
+              <button class="primary" type="submit">添加</button>
+            </div>
+          </form>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>账户</h2><button class="text-action" type="button" id="add-account">添加</button></div>
+          <ul id="account-list" class="items"></ul>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>笔记</h2><button class="text-action" type="button" id="add-note">添加</button></div>
+          <p class="help">纪律、定投、计划这类文字，复制给 AI 时会一起带上。</p>
+          <ul id="note-list" class="items"></ul>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>设置</h2></div>
+          <form id="settings-form">
+            <label>应急金目标（元）<input name="ef_target" inputmode="decimal" required></label>
+            <div class="form-pair">
+              <label>澳币汇率<input name="aud_rate" inputmode="decimal" required></label>
+              <label>每月专项附加扣除<input name="special_monthly" inputmode="decimal" required></label>
+            </div>
+            <p class="error" role="alert" hidden></p>
+            <button class="quiet" type="submit">保存设置</button>
+          </form>
+        </section>
+        <div class="more-actions">
+          <button class="quiet" id="install" type="button">添加到主屏幕</button>
+          <button class="quiet" id="logout" type="button" hidden>退出登录</button>
+        </div>
+      </section>
     </main>
   </div>
 
-  <nav class="dock" id="dock" aria-label="账本导航" hidden>
-    <button data-nav="overview" aria-current="page">总览</button>
-    <button data-nav="ledger">流水</button>
-    <button id="new-entry" class="primary">＋ 记一笔</button>
-    <button data-nav="accounts">账户</button>
+  <nav class="dock" id="dock" aria-label="导航" hidden>
+    <button type="button" data-nav="home" aria-current="page">首页</button>
+    <button type="button" data-nav="details">明细</button>
+    <button type="button" id="open-drop" class="primary">扔进来</button>
+    <button type="button" data-nav="archive">归档</button>
+    <button type="button" data-nav="more">更多</button>
   </nav>
   <p class="toast" id="toast" role="status" hidden></p>
 
-  <dialog id="entry-dialog">
-    <form id="entry-form">
-      <div class="dialog-head"><h2>记一笔</h2><button class="close" type="button" data-close aria-label="关闭">×</button></div>
-      <button class="quiet draft-link" id="open-draft" type="button" hidden>用文字或截图整理</button>
-      <p id="draft-review" class="help" hidden>请核对金额、日期和账户后再保存。</p>
-      <label>类型<select name="kind" required><option value="" disabled>请选择</option><option value="expense">支出</option><option value="income">收入</option><option value="transfer">转账／还款</option></select></label>
-      <label>金额<input name="amount" inputmode="decimal" required maxlength="12" placeholder="0.00"></label>
-      <div class="form-pair">
-        <label id="entry-account-label"><span>账户</span><select name="account" required></select></label>
-        <label>日期<input name="day" type="date" required></label>
+  <dialog id="drop-dialog" aria-labelledby="drop-title">
+    <div class="dialog-head"><h2 id="drop-title">扔进来</h2><button class="close" type="button" data-close aria-label="关闭">×</button></div>
+    <form id="drop-form">
+      <textarea name="text" rows="4" maxlength="4000" aria-label="文字" placeholder="说一句、粘贴文字或给图片加个备注&#10;例：支付宝还剩 8200，信用卡欠 1500"></textarea>
+      <ul id="thumbs" class="thumbs"></ul>
+      <div class="drop-tools">
+        <button class="tool" type="button" id="mic" aria-pressed="false">🎤 说话</button>
+        <label class="tool">🖼 图片<input id="pick-images" type="file" accept="image/*" multiple hidden></label>
       </div>
-      <label id="target-label" hidden>转入账户<select name="target" disabled></select></label>
-      <label id="category-label">分类<select name="category" required></select></label>
-      <label>备注 <span class="optional">可选</span><input name="note" maxlength="160" placeholder="例如 美团午餐"></label>
+      <p class="help" id="mic-help" hidden>也可以用手机键盘上的麦克风语音输入。</p>
+      <p class="help">工资条、个税、信用卡账单、余额截图都可以。文字和图片会发给 AI 识别，确认后才记账。</p>
       <p class="error" role="alert" hidden></p>
-      <button class="primary submit" type="submit">保存流水</button>
+      <button class="primary submit" type="submit">整理</button>
+    </form>
+    <div id="drop-wait" class="wait" hidden>
+      <span class="spinner" aria-hidden="true"></span>
+      <p>正在识别，一般 10–30 秒。</p>
+      <p class="help">可以先关掉，结果会在「归档」里等你确认。</p>
+    </div>
+    <div id="drop-review" hidden>
+      <p class="summary" id="review-summary"></p>
+      <div id="review-actions"></div>
+      <p class="error" role="alert" hidden></p>
+      <div class="review-buttons">
+        <button class="quiet" type="button" id="review-dismiss">不要了</button>
+        <button class="primary" type="button" id="review-confirm">确认</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="snapshot-dialog" aria-labelledby="snapshot-title">
+    <form id="snapshot-form">
+      <div class="dialog-head"><h2 id="snapshot-title">记余额</h2><button class="close" type="button" data-close aria-label="关闭">×</button></div>
+      <p class="help">只改变了的数字。信用卡填欠款。</p>
+      <label>日期<input name="day" type="date" required></label>
+      <div id="snapshot-rows" class="snapshot-rows"></div>
+      <button class="text-action left" type="button" id="snapshot-add-account">＋ 新账户</button>
+      <p class="error" role="alert" hidden></p>
+      <button class="primary submit" type="submit">保存</button>
     </form>
   </dialog>
 
-  <dialog id="account-dialog">
+  <dialog id="doc-dialog" aria-labelledby="doc-title">
+    <div class="dialog-head"><h2 id="doc-title">资料</h2><button class="close" type="button" data-close aria-label="关闭">×</button></div>
+    <div id="doc-body"></div>
+    <div class="review-buttons" id="doc-buttons"></div>
+  </dialog>
+
+  <dialog id="context-dialog" aria-labelledby="context-title">
+    <div class="dialog-head"><h2 id="context-title">复制给 AI</h2><button class="close" type="button" data-close aria-label="关闭">×</button></div>
+    <p class="help">粘贴到豆包、Gemini 或 Claude 的新对话里，就能接着聊。</p>
+    <pre id="context-text" class="context"></pre>
+    <button class="primary submit" type="button" id="context-copy">复制全部</button>
+  </dialog>
+
+  <dialog id="account-dialog" aria-labelledby="account-title">
     <form id="account-form">
-      <div class="dialog-head"><h2>新增账户</h2><button class="close" type="button" data-close aria-label="关闭">×</button></div>
-      <label>名称<input name="name" required maxlength="32" placeholder="例如 余额宝或澳洲信用卡"></label>
+      <div class="dialog-head"><h2 id="account-title">账户</h2><button class="close" type="button" data-close aria-label="关闭">×</button></div>
+      <label>名称<input name="name" maxlength="24" required placeholder="例如 余额宝、招行储蓄卡"></label>
       <div class="form-pair">
-        <label>币种<select name="currency"><option value="CNY">人民币 CNY</option><option value="AUD">澳元 AUD</option></select></label>
-        <label>类型<select name="kind"><option value="asset">资产账户</option><option value="card">信用卡</option></select></label>
+        <label>类型<select name="kind"><option value="cash">现金类</option><option value="invest">投资</option><option value="card">信用卡</option><option value="receivable">应收（待报销等）</option></select></label>
+        <label>币种<select name="currency"><option value="CNY">人民币</option><option value="AUD">澳币</option></select></label>
       </div>
-      <label><span id="opening-title">期初余额</span><input name="opening" inputmode="decimal" value="0" required maxlength="12"></label>
-      <p id="account-help" class="help" hidden></p>
+      <label class="check" id="account-archived-label"><input type="checkbox" name="archived"> 不再使用（隐藏）</label>
+      <p class="help">现金类和信用卡算进应急金；投资、应收和澳币不算。</p>
       <p class="error" role="alert" hidden></p>
-      <button class="primary submit" type="submit">保存账户</button>
+      <button class="primary submit" type="submit">保存</button>
     </form>
   </dialog>
 
-  <dialog id="draft-dialog">
-    <form id="draft-form">
-      <div class="dialog-head"><h2>整理记账草稿</h2><button type="button" class="close" data-close aria-label="关闭">×</button></div>
-      <label id="ocr-field" hidden>支付截图<input type="file" accept="image/png,image/jpeg" id="ocr-image"></label>
-      <label>流水文字<textarea name="text" maxlength="4000" rows="5" placeholder="例如 昨晚用澳洲信用卡吃饭花了 32 澳元"></textarea></label>
-      <p class="help">可用手机键盘的语音输入。截图在账本服务器识别。</p>
-      <p id="draft-disclosure" class="help" hidden>点击「用 DeepSeek 整理」会把上面的文字和账本账户名称发送给 DeepSeek。</p>
+  <dialog id="note-dialog" aria-labelledby="note-title">
+    <form id="note-form">
+      <div class="dialog-head"><h2 id="note-title">笔记</h2><button class="close" type="button" data-close aria-label="关闭">×</button></div>
+      <label>标题<input name="title" maxlength="40" required></label>
+      <label>信息状态<select name="label"><option value="verified">已验证</option><option value="self_reported">本人陈述</option><option value="pending">待确认</option><option value="research">研究快照</option><option value="principle">既定原则</option></select></label>
+      <label>内容<textarea name="body" rows="9" maxlength="4000"></textarea></label>
       <p class="error" role="alert" hidden></p>
-      <button id="make-draft" class="primary submit" type="submit">用 DeepSeek 整理</button>
-      <button id="use-note" class="quiet" type="button">带文字回表单</button>
+      <div class="review-buttons">
+        <button class="quiet danger" type="button" id="note-delete">删除</button>
+        <button class="primary" type="submit">保存</button>
+      </div>
     </form>
   </dialog>
-  <dialog id="install-dialog">
-    <div class="dialog-head"><h2>添加到主屏幕</h2><button type="button" class="close" data-close aria-label="关闭">×</button></div>
-    <p>在 iPhone 的 Safari 里点「分享」，再选「添加到主屏幕」。在 Android 的 Chrome 里打开浏览器菜单，选「安装应用」或「添加到主屏幕」。</p>
+
+  <dialog id="oneoff-dialog" aria-labelledby="oneoff-title">
+    <form id="oneoff-form">
+      <div class="dialog-head"><h2 id="oneoff-title">一次性支出</h2><button class="close" type="button" data-close aria-label="关闭">×</button></div>
+      <label>是什么<input name="item" maxlength="40" required placeholder="例如 给家里买东西"></label>
+      <div class="form-pair">
+        <label>金额<input name="amount" inputmode="decimal" required></label>
+        <label>币种<select name="currency"><option value="CNY">人民币</option><option value="AUD">澳币</option></select></label>
+      </div>
+      <label>日期<input name="day" type="date" required></label>
+      <p class="error" role="alert" hidden></p>
+      <button class="primary submit" type="submit">保存</button>
+    </form>
+  </dialog>
+
+  <dialog id="install-dialog" aria-labelledby="install-title">
+    <div class="dialog-head"><h2 id="install-title">添加到主屏幕</h2><button type="button" class="close" data-close aria-label="关闭">×</button></div>
+    <p>iPhone：在 Safari 里点「分享」，选「添加到主屏幕」。Android：在 Chrome 菜单里选「安装应用」或「添加到主屏幕」。</p>
   </dialog>
 </body>
 </html>

@@ -6,7 +6,8 @@
     "node": ">=22.16"
   },
   "scripts": {
-    "start": "node --env-file-if-exists=.env server.mjs",
+    "start": "node --no-warnings=ExperimentalWarning --env-file-if-exists=.env server.mjs",
+    "import": "node --no-warnings=ExperimentalWarning --env-file-if-exists=.env import-seed.mjs",
     "backup": "node --env-file-if-exists=.env backup.mjs",
     "credentials": "node credentials.mjs",
     "test": "node --test"

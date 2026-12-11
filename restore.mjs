@@ -18,8 +18,10 @@ try {
     if (db.prepare('PRAGMA quick_check').get().quick_check !== 'ok') {
       throw new Error('账本备份损坏');
     }
-    db.prepare('SELECT id, name, currency, kind, opening FROM accounts LIMIT 0');
-    db.prepare('SELECT id, account_id, target_id, kind, amount, day, category, note, voided FROM entries LIMIT 0');
+    db.prepare('SELECT id, name, currency, kind, archived FROM accounts LIMIT 0');
+    db.prepare('SELECT snapshot_id, account_id, amount FROM snapshot_items LIMIT 0');
+    db.prepare('SELECT id, kind, month, paid_on, net FROM payslips LIMIT 0');
+    db.prepare('SELECT id, status, summary FROM docs LIMIT 0');
     if (db.prepare('PRAGMA foreign_key_check').get()) throw new Error('账本备份中的账户引用无效');
   } finally {
     db.close();

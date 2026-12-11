@@ -1,10 +1,12 @@
 import { createServer } from 'node:http';
-import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { backup } from 'node:sqlite';
+import { mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAuth } from './auth.mjs';
-import { draftFromText, textFromImage } from './drafts.mjs';
+import { createAi } from './ai.mjs';
+import { apply, docKind, normalize } from './actions.mjs';
+import { InputError, check, money, openStore, text, today, yuan } from './store.mjs';
 
 const port = Number(process.env.LEDGER_PORT ?? 4180);
 const dataDir = process.env.LEDGER_DATA_DIR ?? fileURLToPath(new URL('./data', import.meta.url));
@@ -13,67 +15,18 @@ const address = new URL(process.env.LEDGER_PUBLIC_URL ?? 'http://127.0.0.1:' + p
 const secure = address.protocol === 'https:';
 const localOnly = address.origin === 'http://127.0.0.1:' + port && host === '127.0.0.1';
 const password = process.env.LEDGER_PASSWORD_HASH ?? '';
-const apiKey = process.env.DEEPSEEK_API_KEY ?? '';
-const model = process.env.DEEPSEEK_MODEL ?? 'deepseek-flash';
-const ocrLanguages = process.env.LEDGER_OCR_LANG ?? '';
+const zone = process.env.LEDGER_TIMEZONE ?? 'Asia/Shanghai';
+const keepBackups = Number(process.env.LEDGER_BACKUP_DAYS ?? 14);
 if (address.href !== address.origin + '/' || (!localOnly && (!secure || !password))) {
   throw new Error('外网部署须配置 HTTPS 域名和 LEDGER_PASSWORD_HASH');
 }
 process.umask(0o077);
 mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 const auth = password ? createAuth({ authPath: join(dataDir, 'sessions.sqlite'), password, secure }) : null;
-let drafting = false;
-let readingImage = false;
-const db = new DatabaseSync(join(dataDir, 'ledger.sqlite'));
-db.exec(`
-  PRAGMA foreign_keys = ON;
-  PRAGMA busy_timeout = 3000;
-  PRAGMA journal_mode = WAL;
-  CREATE TABLE IF NOT EXISTS accounts (
-    id TEXT PRIMARY KEY, name TEXT NOT NULL, currency TEXT NOT NULL CHECK(currency IN ('CNY', 'AUD')),
-    kind TEXT NOT NULL CHECK(kind IN ('asset', 'card')), opening INTEGER NOT NULL,
-    UNIQUE(name, currency)
-  ) STRICT;
-  CREATE TABLE IF NOT EXISTS entries (
-    id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id),
-    target_id TEXT REFERENCES accounts(id), kind TEXT NOT NULL CHECK(kind IN ('expense', 'income', 'transfer')),
-    amount INTEGER NOT NULL CHECK(amount > 0), day TEXT NOT NULL, category TEXT NOT NULL,
-    note TEXT NOT NULL, voided INTEGER NOT NULL DEFAULT 0,
-    CHECK((kind = 'transfer' AND target_id IS NOT NULL AND account_id <> target_id)
-      OR (kind <> 'transfer' AND target_id IS NULL))
-  ) STRICT;
-  CREATE INDEX IF NOT EXISTS entries_active_day ON entries(day DESC) WHERE voided = 0;
-`);
-const findAccount = db.prepare('SELECT * FROM accounts WHERE id = ?');
-const findEntry = db.prepare('SELECT * FROM entries WHERE id = ?');
-const selectAccounts = db.prepare('SELECT * FROM accounts ORDER BY rowid');
-const pageSize = 40;
-const findCursor = db.prepare('SELECT day, rowid AS position FROM entries WHERE id = ?');
-const selectPage = db.prepare(`SELECT e.* FROM entries e JOIN accounts a ON a.id = e.account_id
-  WHERE e.voided = 0 AND (:currency = '' OR a.currency = :currency)
-    AND (:day IS NULL OR e.day <= :day)
-    AND (:day IS NULL OR e.day <> :day OR e.rowid < :position)
-  ORDER BY e.day DESC, e.rowid DESC LIMIT :limit`);
-const selectRecent = db.prepare(`SELECT e.* FROM entries e JOIN accounts a ON a.id = e.account_id
-  WHERE e.voided = 0 AND a.currency = ? ORDER BY e.day DESC, e.rowid DESC LIMIT 5`);
-const selectMonthly = db.prepare(`SELECT a.currency, e.kind, e.category, SUM(e.amount) AS amount
-  FROM entries e JOIN accounts a ON a.id = e.account_id
-  WHERE e.voided = 0 AND e.kind <> 'transfer' AND e.day BETWEEN ? AND ?
-  GROUP BY a.currency, e.kind, e.category`);
-const selectBalances = db.prepare(`WITH movements AS (
-  SELECT account_id AS id, SUM(CASE kind WHEN 'income' THEN amount ELSE -amount END) AS delta
-    FROM entries WHERE voided = 0 GROUP BY account_id
-  UNION ALL
-  SELECT target_id, SUM(amount) FROM entries WHERE voided = 0 AND target_id IS NOT NULL GROUP BY target_id
-), balances AS (
-  SELECT id, SUM(delta) AS delta FROM movements GROUP BY id
-)
-SELECT a.*, a.opening + COALESCE(b.delta, 0) AS balance
-FROM accounts a LEFT JOIN balances b ON a.id = b.id ORDER BY a.rowid`);
-const insertAccount = db.prepare('INSERT INTO accounts VALUES (:id, :name, :currency, :kind, :opening)');
-const insertEntry = db.prepare(`INSERT INTO entries (id, account_id, target_id, kind, amount, day, category, note)
-  VALUES (:id, :account_id, :target_id, :kind, :amount, :day, :category, :note)`);
-const voidEntry = db.prepare('UPDATE entries SET voided = 1 WHERE id = ?');
+const ai = createAi({ baseUrl: process.env.AI_BASE_URL, key: process.env.AI_API_KEY, model: process.env.AI_MODEL });
+const store = openStore(join(dataDir, 'ledger.sqlite'));
+const now = () => today(zone);
+let running = 0;
 
 const assets = {
   '/': ['index.html', 'text/html; charset=utf-8'],
@@ -86,177 +39,172 @@ const assets = {
   '/icons/apple.png': ['icons/apple.png', 'image/png'],
 };
 const publicDir = fileURLToPath(new URL('./public', import.meta.url));
-
-class InputError extends Error {}
+const signatures = { 'image/png': '89504e47', 'image/jpeg': 'ffd8ff', 'image/webp': '52494646' };
 
 function send(response, status, data) {
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   response.end(JSON.stringify(data));
 }
 
-function requireInput(valid, message) {
-  if (!valid) throw new InputError(message);
-}
-
-function shortText(value, max) {
-  requireInput(typeof value === 'string' && value.length <= max, '文字格式有误');
-  return value.trim();
-}
-
-function uuid(value) {
-  requireInput(typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value), '记录编号无效');
-  return value;
-}
-
-function cents(value, allowZero = false) {
-  requireInput(typeof value === 'string' && /^\d{1,9}(\.\d{1,2})?$/.test(value), '请输入最多两位小数的金额');
-  const [whole, fraction = ''] = value.split('.');
-  const amount = Number(whole) * 100 + Number(fraction.padEnd(2, '0'));
-  requireInput(amount > 0 || allowZero, '金额须大于零');
-  return amount;
-}
-
-function localDate(value) {
-  requireInput(typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value), '请选择日期');
-  const instant = new Date(value + 'T00:00:00Z');
-  requireInput(Number.isFinite(+instant) && instant.toISOString().slice(0, 10) === value, '日期无效');
-  return value;
-}
-
-async function readBody(request, limit) {
+async function readJson(request, limit = 64 * 1024) {
+  check(request.headers['content-type']?.split(';')[0] === 'application/json', '请求格式不正确');
   let size = 0;
   const parts = [];
   for await (const part of request.iterator({ destroyOnReturn: false })) {
     size += part.length;
     if (size > limit) {
       request.resume();
-      throw new InputError('请求内容过长');
+      throw new InputError('内容过大，请少放几张图片');
     }
     parts.push(part);
   }
-  return Buffer.concat(parts);
-}
-
-async function readJson(request, limit = 8192) {
-  requireInput(request.headers['content-type']?.split(';')[0] === 'application/json', '请求格式不正确');
-  const body = await readBody(request, limit);
   try {
-    const data = JSON.parse(body);
+    const data = JSON.parse(Buffer.concat(parts));
     if (data && typeof data === 'object' && !Array.isArray(data)) return data;
   } catch {}
   throw new InputError('请求格式不正确');
 }
 
-async function runDraft(request, response) {
-  if (!apiKey) return send(response, 503, { error: '文字整理尚未配置' });
-  const data = await readJson(request, 16_384);
-  const text = shortText(data.text, 4000);
-  requireInput(text.length > 0, '请输入要整理的内容');
-  const today = localDate(data.today);
-  if (drafting) return send(response, 429, { error: '已有草稿正在整理，请稍后再试' });
-  drafting = true;
+function accountsView() {
+  const asOf = now();
+  return store.accounts().map(account => ({ ...account, balance: store.balanceAsOf(account.id, asOf) }));
+}
+
+function moreView() {
+  return { accounts: accountsView(), todos: store.todos(), notes: store.notes(), settings: store.settings() };
+}
+
+function docView(id) {
+  const doc = store.getDoc(id);
+  check(doc, '找不到这份资料');
+  return doc;
+}
+
+async function recognize(id) {
+  const doc = store.getDoc(id);
+  const images = doc.files.map(fileId => store.file(fileId)).map(file => ({ mime: file.mime, data: Buffer.from(file.data) }));
+  const context = {
+    today: now(),
+    accounts: accountsView().filter(account => !account.archived)
+      .map(({ id: accountId, name, currency, kind, balance }) => ({ id: accountId, name, currency, kind, balance: yuan(balance) })),
+    todos: store.todos().filter(todo => !todo.done).map(({ id: todoId, title, due }) => ({ id: todoId, title, due })),
+  };
   try {
-    const accounts = selectAccounts.all().map(({ id, name, currency, kind }) => ({ id, name, currency, kind }));
-    const draft = await draftFromText({ key: apiKey, model, text, accounts, today });
-    return send(response, 200, { draft });
-  } catch {
-    return send(response, 502, { error: 'DeepSeek 暂时无法整理，可手工记账' });
+    const raw = await ai.extract({ text: doc.input, images, context });
+    const actions = normalize(Array.isArray(raw.actions) ? raw.actions : [], store, now());
+    const summary = typeof raw.summary === 'string' ? raw.summary.slice(0, 300) : '';
+    store.updateDoc(id, { kind: docKind(actions), status: 'pending', summary: summary || '已整理', result: { actions } });
+  } catch (error) {
+    console.error('recognize failed:', error.message);
+    store.updateDoc(id, { kind: 'other', status: 'failed', summary: '识别失败，可以重试或手动记录', result: { error: error.message.slice(0, 300) } });
   } finally {
-    drafting = false;
+    running -= 1;
   }
 }
 
-async function runOcr(request, response) {
-  if (!ocrLanguages) return send(response, 503, { error: '截图识别尚未配置' });
-  requireInput(['image/png', 'image/jpeg'].includes(request.headers['content-type']), '请选择 PNG 或 JPEG 图片');
-  const body = await readBody(request, 4 * 1024 * 1024);
-  const png = body.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'));
-  const jpg = body.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'));
-  requireInput(png || jpg, '请选择 PNG 或 JPEG 图片');
-  if (readingImage) return send(response, 429, { error: '已有图片正在识别，请稍后再试' });
-  readingImage = true;
-  try {
-    const text = await textFromImage(body, ocrLanguages);
-    return send(response, 200, { text });
-  } catch {
-    return send(response, 422, { error: '无法识别这张图片，请换一张清晰截图或输入文字' });
-  } finally {
-    readingImage = false;
-  }
+function startRecognition(id) {
+  check(running < 2, '正在识别其他资料，请稍等几秒再试');
+  running += 1;
+  recognize(id);
 }
 
-function readLedger(query) {
-  const currency = query.get('currency') ?? '';
-  requireInput(['', 'CNY', 'AUD'].includes(currency), '请选择币种');
-  const before = query.get('before');
-  const cursor = before === null ? null : findCursor.get(uuid(before));
-  requireInput(before === null || cursor, '流水位置无效，请重新加载');
-  const entries = selectPage.all({
-    currency, day: cursor?.day ?? null, position: cursor?.position ?? 0, limit: pageSize + 1,
+async function inbox(request) {
+  check(ai, 'AI 识别还没配置，可以先用「记余额」');
+  const data = await readJson(request, 40 * 1024 * 1024);
+  const input = text(String(data.text ?? ''), 4000, '文字太长了');
+  const images = Array.isArray(data.images) ? data.images : [];
+  check(images.length <= 10, '一次最多 10 张图片');
+  const files = images.map(image => {
+    check(Object.hasOwn(signatures, image?.mime) && typeof image.data === 'string', '只支持 PNG、JPEG 或 WebP 图片');
+    const bytes = Buffer.from(image.data, 'base64');
+    check(bytes.length > 0 && bytes.length <= 6 * 1024 * 1024, '单张图片不能超过 6 MB');
+    check(bytes.subarray(0, 4).toString('hex').startsWith(signatures[image.mime]), '图片文件无效');
+    return { mime: image.mime, data: bytes };
   });
-  const items = entries.slice(0, pageSize);
-  return { accounts: selectAccounts.all(), entries: items, next: entries.length > pageSize ? items.at(-1).id : null };
+  check(input || files.length, '说一句或放一张图片');
+  const id = store.createDoc(input, files);
+  startRecognition(id);
+  return { id };
 }
 
-function readDashboard(query) {
-  const day = localDate(query.get('day'));
-  return {
-    accounts: selectBalances.all(),
-    monthly: selectMonthly.all(day.slice(0, 8) + '01', day),
-    recent: { CNY: selectRecent.all('CNY'), AUD: selectRecent.all('AUD') },
-  };
+function snapshotFromForm(data) {
+  check(Array.isArray(data.items), '请填写余额');
+  const kinds = new Map(store.accounts().map(account => [account.id, account.kind]));
+  const items = data.items.map(item => {
+    check(kinds.has(item.account), '账户不存在');
+    const amount = money(item.amount, { signed: true });
+    return { account: item.account, amount: kinds.get(item.account) === 'card' ? -Math.abs(amount) : amount };
+  });
+  store.saveSnapshot({ day: data.day, items, note: text(String(data.note ?? ''), 80) });
 }
 
-function saveAccount(data) {
-  const id = uuid(data.id);
-  const name = shortText(data.name, 32);
-  requireInput(name.length > 0, '请输入账户名称');
-  requireInput(['CNY', 'AUD'].includes(data.currency), '请选择币种');
-  requireInput(['asset', 'card'].includes(data.kind), '请选择账户类型');
-  const opening = cents(data.opening, true) * (data.kind === 'card' ? -1 : 1);
-  const account = { id, name, currency: data.currency, kind: data.kind, opening: opening || 0 };
-  const existing = findAccount.get(id);
-  if (existing) {
-    requireInput(Object.keys(account).every(key => account[key] === existing[key]), '这次保存与之前的请求不同');
-    return;
-  }
-  requireInput(!db.prepare('SELECT id FROM accounts WHERE name = ? AND currency = ?').get(name, data.currency), '这个账户已存在');
-  insertAccount.run(account);
-}
+const getRoutes = {
+  '/api/dashboard': () => store.dashboard(now()),
+  '/api/details': () => store.details(),
+  '/api/more': () => moreView(),
+  '/api/docs': () => ({ docs: store.docs(200) }),
+  '/api/context': () => ({ text: store.contextPack(now()) }),
+};
 
-function saveEntry(data) {
-  const account = findAccount.get(uuid(data.account));
-  requireInput(account, '请选择账户');
-  requireInput(['expense', 'income', 'transfer'].includes(data.kind), '请选择流水类型');
-  let target = null;
-  if (data.kind === 'transfer') {
-    target = findAccount.get(uuid(data.target));
-    requireInput(target && target.id !== account.id && target.currency === account.currency, '请选择另一个同币种账户');
-  }
-  const category = target ? '账户转账' : shortText(data.category, 20);
-  requireInput(category.length > 0, '请选择分类');
-  const entry = {
-    id: uuid(data.id), account_id: account.id, target_id: target?.id ?? null,
-    kind: data.kind, amount: cents(data.amount), day: localDate(data.day),
-    category, note: shortText(data.note, 160),
-  };
-  const existing = findEntry.get(entry.id);
-  if (existing) {
-    requireInput(!existing.voided && Object.keys(entry).every(key => entry[key] === existing[key]), '这次保存与之前的请求不同');
-    return;
-  }
-  insertEntry.run(entry);
-}
+const postRoutes = {
+  '/api/snapshots': snapshotFromForm,
+  '/api/snapshots/delete': data => store.deleteSnapshot(data.id),
+  '/api/accounts': data => store.createAccount(data),
+  '/api/accounts/update': data => store.updateAccount(data),
+  '/api/todos': data => store.addTodo(data),
+  '/api/todos/update': data => store.updateTodo(data),
+  '/api/todos/delete': data => store.deleteTodo(data.id),
+  '/api/notes': data => store.saveNote(data),
+  '/api/notes/delete': data => store.deleteNote(data.id),
+  '/api/settings': data => store.saveSettings(data),
+  '/api/one-offs': data => store.addOneOff({ day: data.day, item: data.item, amount: money(data.amount), currency: data.currency }),
+  '/api/one-offs/delete': data => store.deleteOneOff(data.id),
+  '/api/payslips/delete': data => store.deletePayslip(data.id),
+  '/api/docs/confirm': data => {
+    const doc = docView(data.id);
+    check(doc.status === 'pending', '这份资料已经处理过');
+    const actions = normalize(data.actions, store, now(), true);
+    const done = apply(actions, store, doc.id);
+    store.updateDoc(doc.id, { kind: docKind(actions), status: 'done', summary: doc.summary, result: { actions, done } });
+    return { done };
+  },
+  '/api/docs/dismiss': data => {
+    const doc = docView(data.id);
+    check(doc.status === 'pending' || doc.status === 'failed', '这份资料已经处理过');
+    store.updateDoc(doc.id, { kind: doc.kind, status: 'dismissed', summary: doc.summary, result: doc.result });
+  },
+  '/api/docs/retry': data => {
+    const doc = docView(data.id);
+    check(ai, 'AI 识别还没配置');
+    check(doc.status === 'failed' || doc.status === 'dismissed', '这份资料不需要重试');
+    store.updateDoc(doc.id, { kind: 'other', status: 'processing', summary: '', result: {} });
+    startRecognition(doc.id);
+  },
+  '/api/docs/delete': data => store.deleteDoc(docView(data.id).id),
+};
 
-createServer({ requestTimeout: 40_000 }, async (request, response) => {
+function runBackup() {
+  const dir = join(dataDir, 'backups');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const name = 'ledger-' + now() + '.sqlite';
+  const existing = readdirSync(dir).filter(file => /^ledger-\d{4}-\d{2}-\d{2}\.sqlite$/.test(file)).sort();
+  if (existing.includes(name)) return;
+  backup(store.db, join(dir, name)).then(() => {
+    for (const old of [...existing, name].slice(0, -keepBackups)) rmSync(join(dir, old), { force: true });
+  }).catch(error => console.error('backup failed:', error.message));
+}
+runBackup();
+setInterval(runBackup, 60 * 60 * 1000).unref();
+
+createServer({ requestTimeout: 120_000 }, async (request, response) => {
   response.setHeader('Cache-Control', 'no-store');
   response.setHeader('X-Content-Type-Options', 'nosniff');
   response.setHeader('Referrer-Policy', 'no-referrer');
-  response.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+  response.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' blob: data:; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
   if (request.headers.host !== address.host) return send(response, 403, { error: '请使用账本配置的域名' });
 
   try {
-    const { pathname: path, searchParams } = new URL(request.url, address);
+    const { pathname: path } = new URL(request.url, address);
     const active = !auth || auth.active(request);
     if (request.method === 'GET' && Object.hasOwn(assets, path)) {
       const [file, type] = assets[path];
@@ -267,7 +215,7 @@ createServer({ requestTimeout: 40_000 }, async (request, response) => {
       return send(response, 403, { error: '请从账本页面操作' });
     }
     if (request.method === 'GET' && path === '/api/session') {
-      return send(response, 200, { active, login: Boolean(auth), drafts: Boolean(apiKey), ocr: Boolean(ocrLanguages) });
+      return send(response, 200, { active, login: Boolean(auth), ai: Boolean(ai), today: now() });
     }
     if (request.method === 'POST' && path === '/api/login' && auth) {
       const data = await readJson(request);
@@ -275,27 +223,34 @@ createServer({ requestTimeout: 40_000 }, async (request, response) => {
       if (status === 200) return send(response, status, { ok: true });
       return send(response, status, { error: status === 429 ? '尝试过于频繁，请稍后再试' : '密码不正确' });
     }
-    if (!active && path.startsWith('/api/')) return send(response, 401, { error: '请先登录账本' });
-    if (request.method === 'GET' && path === '/api/ledger') return send(response, 200, readLedger(searchParams));
-    if (request.method === 'GET' && path === '/api/dashboard') return send(response, 200, readDashboard(searchParams));
+    if (!active && path.startsWith('/api/')) return send(response, 401, { error: '请先登录' });
+    if (request.method === 'GET') {
+      if (Object.hasOwn(getRoutes, path)) return send(response, 200, getRoutes[path]());
+      const docMatch = path.match(/^\/api\/docs\/([0-9a-f-]{36})$/);
+      if (docMatch) return send(response, 200, docView(docMatch[1]));
+      const fileMatch = path.match(/^\/api\/files\/([0-9a-f-]{36})$/);
+      const file = fileMatch && store.file(fileMatch[1]);
+      if (file) {
+        response.writeHead(200, { 'Content-Type': file.mime, 'Cache-Control': 'private, max-age=86400' });
+        return response.end(Buffer.from(file.data));
+      }
+    }
     if (request.method === 'POST') {
       if (path === '/api/logout' && auth) {
         auth.logout(request, response);
         return send(response, 200, { ok: true });
       }
-      if (path === '/api/draft') return await runDraft(request, response);
-      if (path === '/api/ocr') return await runOcr(request, response);
-      const write = new Map([['/api/accounts', saveAccount], ['/api/entries', saveEntry],
-        ['/api/void', data => voidEntry.run(uuid(data.id))]]).get(path);
-      if (write) {
-        write(await readJson(request));
-        return send(response, 200, { ok: true });
+      if (path === '/api/inbox') return send(response, 200, await inbox(request));
+      if (Object.hasOwn(postRoutes, path)) {
+        const result = postRoutes[path](await readJson(request));
+        return send(response, 200, result && typeof result === 'object' ? result : { ok: true });
       }
     }
     return send(response, 404, { error: '页面不存在' });
   } catch (error) {
     if (error instanceof InputError) return send(response, 400, { error: error.message });
-    console.error(error.code ?? 'Unexpected ledger error');
+    console.error(error);
     return send(response, 500, { error: '暂时无法处理，请稍后重试' });
   }
 }).listen(port, host, () => console.log('账本地址 ' + address.origin));
+
