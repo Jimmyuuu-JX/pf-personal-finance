@@ -39,12 +39,12 @@ https_status() {
 }
 
 confirmed() {
-  local expected_image=$1 container
+  local expected_image=$1 container home_status dashboard_status
   container=$(ledger_container) && [[ $container =~ ^[0-9a-f]{12,64}$ ]] &&
     [[ $(mounted_volume "$container") == "$volume" ]] &&
     [[ $(docker inspect --format '{{.Image}}' "$container") == "$expected_image" ]] &&
-    [[ $(https_status /) == 200 ]] &&
-    [[ $(https_status /api/dashboard) == 401 ]]
+    home_status=$(https_status /) && [[ $home_status == 200 ]] &&
+    dashboard_status=$(https_status /api/dashboard) && [[ $dashboard_status == 401 ]]
 }
 
 wait_for_release() {

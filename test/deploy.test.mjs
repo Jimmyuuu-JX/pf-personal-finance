@@ -32,7 +32,8 @@ function hostCommand() {
   if (command === 'curl') {
     assert(args.includes('finance.test:443:127.0.0.1'));
     const dashboard = args.at(-1).endsWith('/api/dashboard');
-    process.stdout.write(dashboard ? state.image === state.unhealthyImage ? '500' : '401' : '200');
+    process.stdout.write(dashboard ? '401' : '200');
+    if (dashboard && state.image === state.timedOutImage) process.exitCode = 28;
     return;
   }
   assert.equal(command, 'docker');
@@ -166,7 +167,7 @@ test('发布校验 GitHub 版本，沿用原数据卷，失败回到上一版', 
 
     const second = await commit('release-two');
     state.expectedContent = 'release-two';
-    state.unhealthyImage = brokenImage;
+    state.timedOutImage = brokenImage;
     state.candidateImage = brokenImage;
     await save();
     const failed = run('deploy ' + second);
