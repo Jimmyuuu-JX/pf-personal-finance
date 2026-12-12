@@ -38,10 +38,11 @@ async function stop(child) {
   await exited;
 }
 
-function request(port, host, path, { cookie, json, origin = 'https://' + host } = {}) {
+function request(port, host, path, { cookie, json, etag, origin = 'https://' + host } = {}) {
   return new Promise((resolve, reject) => {
     const body = json && JSON.stringify(json);
     const headers = { Host: host };
+    if (etag) headers['If-None-Match'] = etag;
     if (cookie) headers.Cookie = cookie;
     if (body) Object.assign(headers, { Origin: origin, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
     const outgoing = httpRequest({ host: '127.0.0.1', port, path, method: json ? 'POST' : 'GET', headers }, incoming => {
@@ -51,7 +52,7 @@ function request(port, host, path, { cookie, json, origin = 'https://' + host } 
         const raw = Buffer.concat(chunks);
         let parsed = null;
         try { parsed = JSON.parse(raw); } catch {}
-        resolve({ status: incoming.statusCode, cookie: incoming.headers['set-cookie']?.[0], json: parsed, raw });
+        resolve({ status: incoming.statusCode, headers: incoming.headers, cookie: incoming.headers['set-cookie']?.[0], json: parsed, raw });
       });
       incoming.on('error', reject);
     });
@@ -117,6 +118,13 @@ test('扔进来识别、确认入账、去重、上下文包、备份恢复', { 
   };
   try {
     assert.equal((await ready()).json.ai, true);
+    const asset = await request(port, host, '/app.js');
+    assert.ok(asset.headers.etag);
+    assert.equal((await request(port, host, '/app.js', { etag: asset.headers.etag })).status, 304);
+    assert.equal((await request(port, host, '/app.js', { etag: '"old"' })).status, 200);
+    const guarded = await request(port, host, '/api/dashboard', { etag: asset.headers.etag });
+    assert.equal(guarded.headers['cache-control'], 'no-store');
+    assert.equal(guarded.status, 401);
     assert.equal((await request(port, host, '/api/dashboard')).status, 401);
     assert.equal((await request(port, host, '/api/login', { json: { password: 'nope' } })).status, 401);
     const login = await request(port, host, '/api/login', { json: { password } });
@@ -159,7 +167,10 @@ test('扔进来识别、确认入账、去重、上下文包、备份恢复', { 
     assert.equal(bill.items[1].category, '其他');
 
     payslip.net = '16650';
-    const confirmed = await post('/api/docs/confirm', { id: doc.id, actions: doc.result.actions });
+    const confirm = () => post('/api/docs/confirm', { id: doc.id, actions: doc.result.actions });
+    const responses = await Promise.all([confirm(), confirm()]);
+    assert.deepEqual(responses.map(r => r.status).sort(), [200, 400]);
+    const confirmed = responses.find(r => r.status === 200);
     assert.equal(confirmed.status, 200, JSON.stringify(confirmed.json));
     assert.equal(confirmed.json.done.length, 3);
     assert.equal((await post('/api/docs/confirm', { id: doc.id, actions: [] })).status, 400);
@@ -184,6 +195,18 @@ test('扔进来识别、确认入账、去重、上下文包、备份恢复', { 
     assert.equal(details.payslips[0].tax, 36000);
     assert.equal(details.payslips[0].net - details.payslips[0].expected_net, 1000);
     assert.equal(details.card.reduce((sum, row) => sum + row.amount, 0), 308850);
+
+    const past = await get('/api/more?day=2026-11-01');
+    assert.equal(past.accounts.find(a => a.id === id('支付宝')).balance, 2000000);
+    assert.equal((await request(port, host, '/api/more?day=bad', { cookie })).status, 400);
+    const save = amount => post('/api/snapshots', { day: '2026-11-01', items: [
+      { account: id('支付宝'), amount, previous: 2000000 },
+    ] });
+    const writes = await Promise.all([save('19000'), save('21000')]);
+    assert.deepEqual(writes.map(r => r.status).sort(), [200, 400]);
+    const after = await get('/api/more?day=2026-11-01');
+    assert.equal(after.accounts.find(a => a.id === id('基金')).balance, 100000);
+    assert.equal((await get('/api/dashboard')).latest.net, latest.net);
 
     const again = await post('/api/inbox', { text: '同一份账单' });
     for (let i = 0; i < 50; i += 1) {

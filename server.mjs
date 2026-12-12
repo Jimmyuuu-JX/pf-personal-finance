@@ -1,12 +1,13 @@
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { backup } from 'node:sqlite';
-import { mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAuth } from './auth.mjs';
 import { createAi } from './ai.mjs';
 import { apply, docKind, normalize } from './actions.mjs';
-import { InputError, check, money, openStore, text, today, yuan } from './store.mjs';
+import { InputError, check, day, money, openStore, text, today, yuan } from './store.mjs';
 
 const port = Number(process.env.LEDGER_PORT ?? 4180);
 const dataDir = process.env.LEDGER_DATA_DIR ?? fileURLToPath(new URL('./data', import.meta.url));
@@ -17,6 +18,7 @@ const localOnly = address.origin === 'http://127.0.0.1:' + port && host === '127
 const password = process.env.LEDGER_PASSWORD_HASH ?? '';
 const zone = process.env.LEDGER_TIMEZONE ?? 'Asia/Shanghai';
 const keepBackups = Number(process.env.LEDGER_BACKUP_DAYS ?? 14);
+if (!Number.isSafeInteger(keepBackups) || keepBackups < 1) throw new Error('LEDGER_BACKUP_DAYS 必须是正整数');
 if (address.href !== address.origin + '/' || (!localOnly && (!secure || !password))) {
   throw new Error('外网部署须配置 HTTPS 域名和 LEDGER_PASSWORD_HASH');
 }
@@ -42,6 +44,27 @@ const assets = {
   '/icons/apple.png': ['icons/apple.png', 'image/png'],
 };
 const publicDir = fileURLToPath(new URL('./public', import.meta.url));
+// 部署镜像中的静态文件固定不变。只允许浏览器复用公共资源，接口始终 no-store。
+const assetCache = new Map();
+function serveAsset(request, response, path) {
+  const [file, type] = assets[path];
+  if (!assetCache.has(path)) {
+    const body = readFileSync(join(publicDir, file));
+    const etag = '"' + createHash('sha256').update(body).digest('hex') + '"';
+    assetCache.set(path, { body, etag });
+  }
+  const { body, etag } = assetCache.get(path);
+  if (localOnly) assetCache.delete(path);
+  response.setHeader('Cache-Control', 'no-cache');
+  response.setHeader('ETag', etag);
+  if (request.headers['if-none-match'] === etag) {
+    response.writeHead(304);
+    return response.end();
+  }
+  response.writeHead(200, { 'Content-Type': type });
+  response.end(body);
+}
+
 const signatures = { 'image/png': '89504e47', 'image/jpeg': 'ffd8ff', 'image/webp': '52494646' };
 
 function send(response, status, data) {
@@ -68,13 +91,13 @@ async function readJson(request, limit = 64 * 1024) {
   throw new InputError('请求格式不正确');
 }
 
-function accountsView() {
-  const asOf = now();
+function accountsView(asOf = now()) {
   return store.accounts().map(account => ({ ...account, balance: store.balanceAsOf(account.id, asOf) }));
 }
 
-function moreView() {
-  return { accounts: accountsView(), settings: store.settings() };
+function moreView(params) {
+  const asOf = params.has('day') ? day(params.get('day')) : now();
+  return { accounts: accountsView(asOf), settings: store.settings() };
 }
 
 function docView(id) {
@@ -149,9 +172,13 @@ async function retry(request) {
 
 function snapshotFromForm(data) {
   check(Array.isArray(data.items), '请填写余额');
+  day(data.day, '请选择日期');
   const kinds = new Map(store.accounts().map(account => [account.id, account.kind]));
   const items = data.items.map(item => {
     check(kinds.has(item.account), '账户不存在');
+    if (item.previous !== undefined) {
+      check(item.previous === store.balanceAsOf(item.account, data.day), '另一处已更新余额，请重新打开核对后再保存');
+    }
     const amount = money(item.amount, { signed: true });
     return { account: item.account, amount: kinds.get(item.account) === 'card' ? -Math.abs(amount) : amount };
   });
@@ -161,26 +188,26 @@ function snapshotFromForm(data) {
 const getRoutes = {
   '/api/dashboard': () => store.dashboard(now()),
   '/api/details': () => store.details(),
-  '/api/more': () => moreView(),
+  '/api/more': moreView,
   '/api/docs': () => ({ docs: store.docs(200) }),
   '/api/context': () => ({ text: store.contextPack(now()) }),
 };
 
 const postRoutes = {
-  '/api/snapshots': snapshotFromForm,
+  '/api/snapshots': data => store.transaction(() => snapshotFromForm(data)),
   '/api/snapshots/delete': data => store.deleteSnapshot(data.id),
-  '/api/accounts': data => store.createAccount(data),
+  '/api/accounts': data => ({ ok: true, id: store.createAccount(data) }),
   '/api/accounts/update': data => store.updateAccount(data),
   '/api/settings': data => store.saveSettings(data),
   '/api/payslips/delete': data => store.deletePayslip(data.id),
-  '/api/docs/confirm': data => {
+  '/api/docs/confirm': data => store.transaction(() => {
     const doc = docView(data.id);
     check(doc.status === 'pending', '这份资料已经处理过');
     const actions = normalize(data.actions, store, now(), true);
     const done = apply(actions, store, doc.id);
     store.updateDoc(doc.id, { kind: docKind(actions), status: 'done', summary: doc.summary, result: { actions, done } });
     return { done };
-  },
+  }),
   '/api/docs/dismiss': data => {
     const doc = docView(data.id);
     check(doc.status === 'pending' || doc.status === 'failed', '这份资料已经处理过');
@@ -195,7 +222,10 @@ function runBackup() {
   const name = 'ledger-' + now() + '.sqlite';
   const existing = readdirSync(dir).filter(file => /^ledger-\d{4}-\d{2}-\d{2}\.sqlite$/.test(file)).sort();
   if (existing.includes(name)) return;
-  backup(store.db, join(dir, name)).then(() => {
+  // 仅完整备份占用当天的文件名，中断后下一次检查仍可重试。
+  const staging = join(dir, '.daily.tmp');
+  backup(store.db, staging).then(() => {
+    renameSync(staging, join(dir, name));
     for (const old of [...existing, name].slice(0, -keepBackups)) rmSync(join(dir, old), { force: true });
   }).catch(error => console.error('backup failed:', error.message));
 }
@@ -210,13 +240,11 @@ createServer({ requestTimeout: 120_000 }, async (request, response) => {
   if (request.headers.host !== address.host) return send(response, 403, { error: '请使用账本配置的域名' });
 
   try {
-    const { pathname: path } = new URL(request.url, address);
-    const active = !auth || auth.active(request);
+    const { pathname: path, searchParams } = new URL(request.url, address);
     if (request.method === 'GET' && Object.hasOwn(assets, path)) {
-      const [file, type] = assets[path];
-      response.writeHead(200, { 'Content-Type': type });
-      return response.end(readFileSync(join(publicDir, file)));
+      return serveAsset(request, response, path);
     }
+    const active = !auth || auth.active(request);
     if (request.method === 'POST' && request.headers.origin !== address.origin) {
       return send(response, 403, { error: '请从账本页面操作' });
     }
@@ -231,7 +259,7 @@ createServer({ requestTimeout: 120_000 }, async (request, response) => {
     }
     if (!active && path.startsWith('/api/')) return send(response, 401, { error: '请先登录' });
     if (request.method === 'GET') {
-      if (Object.hasOwn(getRoutes, path)) return send(response, 200, getRoutes[path]());
+      if (Object.hasOwn(getRoutes, path)) return send(response, 200, getRoutes[path](searchParams));
       const docMatch = path.match(/^\/api\/docs\/([0-9a-f-]{36})$/);
       if (docMatch) return send(response, 200, docView(docMatch[1]));
     }

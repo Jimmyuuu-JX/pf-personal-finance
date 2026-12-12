@@ -108,6 +108,7 @@ export function openStore(path) {
     insertAccount: q('INSERT INTO accounts (id, name, currency, kind) VALUES (?, ?, ?, ?)'),
     updateAccount: q('UPDATE accounts SET name = ?, currency = ?, kind = ?, archived = ? WHERE id = ?'),
     snapshots: q('SELECT * FROM snapshots ORDER BY day'),
+    recent: q('SELECT * FROM snapshots ORDER BY day DESC LIMIT 12'),
     snapshotByDay: q('SELECT * FROM snapshots WHERE day = ?'),
     snapshotItems: q('SELECT * FROM snapshot_items'),
     itemsFor: q('SELECT account_id, amount FROM snapshot_items WHERE snapshot_id = ?'),
@@ -118,6 +119,9 @@ export function openStore(path) {
     putItem: q('INSERT OR REPLACE INTO snapshot_items VALUES (?, ?, ?)'),
     deleteSnapshot: q('DELETE FROM snapshots WHERE id = ?'),
     payslips: q('SELECT * FROM payslips ORDER BY paid_on, rowid'),
+    latestYear: q(`SELECT * FROM payslips
+      WHERE paid_on >= (SELECT substr(MAX(paid_on), 1, 4) || '-01-01' FROM payslips)
+      ORDER BY paid_on, rowid`),
     payslipsInYear: q("SELECT * FROM payslips WHERE substr(paid_on, 1, 4) = ? AND id <> ? ORDER BY paid_on, rowid"),
     insertPayslip: q(`INSERT INTO payslips (id, kind, month, paid_on, gross, base, performance, incentive, overtime,
       social, special_cum, tax, net, months, status, note, doc_id)
@@ -128,7 +132,10 @@ export function openStore(path) {
       social = excluded.social, special_cum = excluded.special_cum, tax = excluded.tax, net = excluded.net,
       months = excluded.months, status = excluded.status, note = excluded.note, doc_id = excluded.doc_id`),
     deletePayslip: q('DELETE FROM payslips WHERE id = ?'),
-    fingerprint: q('SELECT 1 FROM card_items WHERE fingerprint = ?'),
+    cardCount: q(`SELECT COUNT(*) AS n FROM card_items
+      WHERE account_id = ? AND day = ? AND amount = ? AND merchant = ? AND currency = ?`),
+    pendingCount: q("SELECT COUNT(*) AS n FROM docs WHERE status = 'pending'"),
+    nextPending: q("SELECT id FROM docs WHERE status = 'pending' ORDER BY created DESC LIMIT 1"),
     insertCardItem: q(`INSERT INTO card_items (id, account_id, day, merchant, amount, currency, category, doc_id, fingerprint)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
     cardMonths: q("SELECT substr(day, 1, 7) AS month, category, currency, SUM(amount) AS amount, COUNT(*) AS count FROM card_items GROUP BY month, category, currency ORDER BY month DESC"),
@@ -224,11 +231,13 @@ export function openStore(path) {
     });
   }
 
-  function snapshots() {
-    const items = Map.groupBy(sql.snapshotItems.all(), row => row.snapshot_id);
+  function snapshots(recent = false) {
+    const rows = recent ? sql.recent.all().reverse() : sql.snapshots.all();
+    const items = recent ? null : Map.groupBy(sql.snapshotItems.all(), row => row.snapshot_id);
     const byId = new Map(accounts().map(account => [account.id, account]));
-    return sql.snapshots.all().map(snapshot => {
-      const balances = Object.fromEntries((items.get(snapshot.id) ?? []).map(row => [row.account_id, row.amount]));
+    return rows.map(snapshot => {
+      const entries = recent ? sql.itemsFor.all(snapshot.id) : items.get(snapshot.id) ?? [];
+      const balances = Object.fromEntries(entries.map(row => [row.account_id, row.amount]));
       // 净资产只算人民币 = 现金（扣信用卡，即应急金口径）+ 投资 + 待收回；澳币不按估计汇率折算，单独列出。
       let emergency = 0;
       let invest = 0;
@@ -296,47 +305,48 @@ export function openStore(path) {
     sql.insertPayslip.run(row);
   }
 
-  function payslips() {
-    const all = sql.payslips.all();
-    return all.map(slip => {
-      const prior = all.filter(item => item !== slip && item.paid_on.slice(0, 4) === slip.paid_on.slice(0, 4)
-        && (item.paid_on < slip.paid_on || (item.paid_on === slip.paid_on && all.indexOf(item) < all.indexOf(slip))));
-      const rows = [...prior, slip].map(item => ({ gross: item.gross ?? 0, social: item.social ?? 0,
-        months: item.months, special_cum: item.special_cum ?? 0, tax: item.tax ?? undefined }));
-      const expected = withhold(rows).at(-1);
-      return { ...slip, expected_tax: expected, expected_net: (slip.gross ?? 0) - (slip.social ?? 0) - expected };
+  function payslips(all = sql.payslips.all()) {
+    const years = Map.groupBy(all, slip => slip.paid_on.slice(0, 4));
+    return [...years.values()].flatMap(year => {
+      const taxes = withhold(year.map(item => ({ gross: item.gross ?? 0, social: item.social ?? 0,
+        months: item.months, special_cum: item.special_cum ?? 0, tax: item.tax ?? undefined })));
+      return year.map((slip, i) => ({ ...slip, expected_tax: taxes[i],
+        expected_net: (slip.gross ?? 0) - (slip.social ?? 0) - taxes[i] }));
     });
   }
 
   // 信用卡账单
   // 同一份账单里同一天、同商户、同金额的几笔是真的几笔，按出现次序区分；同一份账单再导一次仍能整份认出。
-  function cardFingerprints(accountId, items) {
+  function newCardItems(accountId, items) {
     const seen = new Map();
-    return items.map(item => {
-      const key = [accountId, item.day, item.amount, item.merchant];
-      const nth = seen.get(key.join('|')) ?? 0;
-      seen.set(key.join('|'), nth + 1);
-      return createHash('sha256').update((nth ? [...key, nth] : key).join('|')).digest('hex');
+    return items.flatMap(item => {
+      // 旧指纹没有币种。按原字段查已有笔数，无需改写历史记录。
+      const fields = [accountId, item.day, item.amount, item.merchant, item.currency];
+      const key = JSON.stringify(fields);
+      if (!seen.has(key)) seen.set(key, { existing: sql.cardCount.get(...fields).n, count: 0 });
+      const entry = seen.get(key);
+      entry.count++;
+      if (entry.count <= entry.existing) return [];
+      const fingerprint = createHash('sha256').update(key + entry.count).digest('hex');
+      return [{ item, fingerprint }];
     });
   }
 
   function cardDuplicates(accountId, items) {
-    return cardFingerprints(accountId, items).filter(fingerprint => sql.fingerprint.get(fingerprint)).length;
+    return items.length - newCardItems(accountId, items).length;
   }
 
   function addCardItems(accountId, items, docId = null) {
-    const account = sql.account.get(accountId);
-    check(account?.kind === 'card', '请选择信用卡账户');
-    const fingerprints = cardFingerprints(accountId, items);
-    let added = 0;
-    for (const [index, item] of items.entries()) {
-      const fingerprint = fingerprints[index];
-      if (sql.fingerprint.get(fingerprint)) continue;
-      sql.insertCardItem.run(randomUUID(), accountId, item.day, item.merchant, item.amount, item.currency,
-        item.category, docId, fingerprint);
-      added += 1;
-    }
-    return { added, skipped: items.length - added };
+    return transaction(() => {
+      const account = sql.account.get(accountId);
+      check(account?.kind === 'card', '请选择信用卡账户');
+      const fresh = newCardItems(accountId, items);
+      for (const { item, fingerprint } of fresh) {
+        sql.insertCardItem.run(randomUUID(), accountId, item.day, item.merchant, item.amount, item.currency,
+          item.category, docId, fingerprint);
+      }
+      return { added: fresh.length, skipped: items.length - fresh.length };
+    });
   }
 
   // 扔进来的记录
@@ -362,10 +372,10 @@ export function openStore(path) {
 
   // 看板
   function dashboard(now = today()) {
-    const list = snapshots();
+    const list = snapshots(true);
     const latest = list.at(-1) ?? null;
     const previous = list.at(-2) ?? null;
-    const slip = payslips().at(-1);
+    const slip = payslips(sql.latestYear.all()).at(-1);
     const { ef_target: target } = settings();
     // 只给能算准的数：余额相加和工资条核对。花销、攒满日期这类要靠推算的不给。
     return {
@@ -376,7 +386,9 @@ export function openStore(path) {
       emergency: { current: latest?.emergency ?? 0, target },
       payslip: slip ? { month: slip.month, kind: slip.kind, paid_on: slip.paid_on, net: slip.net,
         difference: slip.net - slip.expected_net } : null,
-      pending_docs: docs(20).filter(doc => doc.status === 'pending').length,
+      recent: list.map(({ day, net }) => ({ day, net })),
+      pending_docs: sql.pendingCount.get().n,
+      pending_id: sql.nextPending.get()?.id ?? null,
     };
   }
 
@@ -392,8 +404,7 @@ export function openStore(path) {
   function contextPack(now = today()) {
     const fmt = cents => (cents / 100).toLocaleString('zh-CN', { maximumFractionDigits: 2 });
     const { ef_target: target } = settings();
-    const list = snapshots();
-    const latest = list.at(-1);
+    const latest = snapshots(true).at(-1);
     const byId = new Map(accounts().map(account => [account.id, account]));
     const lines = [`# 个人财务上下文包（截至 ${now}）`, '',
       '> 新开 AI 会话时整份贴入。请基于这些信息做计算、核对新数据；除非我明确要求，不要给新的投资研究或配置建议。', ''];

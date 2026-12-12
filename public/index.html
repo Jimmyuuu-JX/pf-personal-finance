@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <meta name="theme-color" content="#f4f3ee">
+  <meta name="theme-color" content="#f4f6f2">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="口袋账本">
   <title>口袋账本</title>
@@ -29,27 +29,53 @@
     <main>
       <section id="home" aria-labelledby="home-title">
         <header class="top">
-          <div><p class="eyebrow" id="today-label"></p><h1 id="home-title">口袋账本</h1></div>
-          <button class="quiet" id="copy-context" type="button">复制给 AI</button>
+          <div><p class="eyebrow" id="today-label"></p><h1 id="home-title">资产概览</h1></div>
+          <button class="quiet" id="copy-context" type="button"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 8h10a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2ZM16 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1"/></svg>复制给 AI</button>
         </header>
         <button class="nudge" id="nudge" type="button" hidden></button>
         <button class="nudge pending" id="pending-banner" type="button" hidden></button>
+        <div class="overview">
         <article class="hero">
-          <p>净资产（人民币）</p>
+          <svg class="waves" aria-hidden="true" viewBox="0 0 240 140">
+            <defs><path id="ripple" d="M0 0C68 4 88 129 154 75S194 10 260 34"/></defs>
+            <use href="#ripple" y="-50"/>
+            <use href="#ripple" y="-45"/>
+            <use href="#ripple" y="-40"/>
+            <use href="#ripple" y="-35"/>
+            <use href="#ripple" y="-30"/>
+            <use href="#ripple" y="-25"/>
+            <use href="#ripple" y="-20"/>
+            <use href="#ripple" y="-15"/>
+            <use href="#ripple" y="-10"/>
+            <use href="#ripple" y="-5"/>
+            <use href="#ripple" y="0"/>
+            <use href="#ripple" y="5"/>
+            <use href="#ripple" y="10"/>
+            <use href="#ripple" y="15"/>
+            <use href="#ripple" y="20"/>
+            <use href="#ripple" y="25"/>
+            <use href="#ripple" y="30"/>
+            <use href="#ripple" y="35"/>
+          </svg>
+          <p>人民币净资产</p>
           <strong id="net">—</strong>
           <dl class="net-parts" id="net-parts" hidden></dl>
-          <div class="hero-bottom"><span id="net-note"></span><button class="hero-action" id="open-snapshot" type="button">记余额</button></div>
+          <div class="hero-bottom"><span id="net-note"></span><button class="hero-action" id="open-snapshot" type="button"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>记余额</button></div>
         </article>
-        <article class="stat">
-          <p>应急金</p>
-          <strong id="ef">—</strong>
+        <section class="panel recent-panel">
+          <div class="panel-head"><h2>净资产走势</h2><button class="text-action" type="button" data-nav="details">全部明细<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button></div>
+          <div id="recent" class="chart"></div>
+        </section>
+        <article class="panel stat">
+          <div class="panel-head"><h2>应急金</h2><strong id="ef">—</strong></div>
           <div class="progress" role="progressbar" id="ef-progress" aria-valuemin="0" aria-valuemax="100"><span id="ef-bar"></span></div>
           <small id="ef-note"></small>
         </article>
         <button class="slip-card" id="slip-card" type="button" data-nav="details" hidden>
-          <span><small>最近一张工资条</small><strong id="slip"></strong></span>
-          <span class="tag" id="slip-check"></span>
+          <span><small>最近工资条</small><strong id="slip"></strong></span>
+          <span class="tag" id="slip-check"></span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
         </button>
+        </div>
       </section>
 
       <section id="details" hidden aria-labelledby="details-title">
@@ -71,9 +97,9 @@
       <section id="more" hidden aria-labelledby="more-title">
         <header class="top"><h1 id="more-title">更多</h1></header>
         <section class="panel" id="docs-panel" hidden>
-          <div class="panel-head"><h2>扔进来的记录</h2></div>
-          <p class="help">每次扔进来的资料和记下的数。图片不留存。</p>
+          <div class="panel-head"><h2>识别记录</h2></div>
           <ul id="docs" class="docs"></ul>
+          <button type="button" class="text-action" id="expand-docs" aria-controls="docs" hidden>展开记录</button>
         </section>
         <section class="panel">
           <div class="panel-head"><h2>账户</h2><button class="text-action" type="button" id="add-account">添加</button></div>
@@ -97,26 +123,27 @@
   </div>
 
   <nav class="dock" id="dock" aria-label="导航" hidden>
-    <button type="button" data-nav="home" aria-current="page">首页</button>
-    <button type="button" data-nav="details">明细</button>
-    <button type="button" id="open-drop" class="primary" hidden>扔进来</button>
-    <button type="button" data-nav="more">更多</button>
+    <span class="brand"><img src="/icons/192.png" width="36" height="36" alt="">口袋账本</span>
+    <button type="button" data-nav="home" aria-current="page"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 9-7 9 7v10H3ZM9 20v-6h6v6"/></svg>首页</button>
+    <button type="button" data-nav="details"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16M6 16v-5m6 5V4m6 12V8"/></svg>明细</button>
+    <button type="button" data-nav="more"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h6v6H4zm10 0h6v6h-6zM4 15h6v6H4zm10 0h6v6h-6z"/></svg>更多</button>
+    <button type="button" id="open-drop" class="primary" hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>扔进来</button>
   </nav>
   <p class="toast" id="toast" role="status" hidden></p>
 
   <dialog id="drop-dialog" aria-labelledby="drop-title">
     <div class="dialog-head"><h2 id="drop-title">扔进来</h2><button class="close" type="button" data-close aria-label="关闭">×</button></div>
     <form id="drop-form">
-      <textarea name="text" rows="4" maxlength="4000" aria-label="文字" placeholder="说一句、粘贴文字或给图片加个备注&#10;例：支付宝还剩 8200，信用卡欠 1500"></textarea>
+      <textarea name="text" rows="4" maxlength="4000" aria-label="文字" placeholder="粘贴识别结果、截图，或直接输入&#10;例：支付宝还剩 8200，信用卡欠 1500"></textarea>
       <ul id="thumbs" class="thumbs"></ul>
       <div class="drop-tools">
-        <button class="tool" type="button" id="mic" aria-pressed="false">🎤 说话</button>
-        <label class="tool">🖼 图片<input id="pick-images" type="file" accept="image/*" multiple hidden></label>
+        <button class="tool" type="button" id="mic" aria-pressed="false">语音输入</button>
+        <label class="tool">选择图片<input id="pick-images" class="sr-only" type="file" accept="image/*" multiple></label>
       </div>
       <p class="help" id="mic-help" hidden>也可以用手机键盘上的麦克风语音输入。</p>
-      <p class="help">工资条、个税、信用卡账单、余额截图都可以。内容会发给 AI 识别，你确认后才记账，图片不留存。</p>
+      <p class="help">支持余额、工资条、个税和信用卡账单。资料发给 AI 整理，确认后才入账。账本保存文字，不保存图片。</p>
       <p class="error" role="alert" hidden></p>
-      <button class="primary submit" type="submit">整理</button>
+      <button class="primary submit" type="submit">交给 AI 整理</button>
     </form>
     <div id="drop-wait" class="wait" hidden>
       <span class="spinner" aria-hidden="true"></span>
@@ -137,7 +164,7 @@
   <dialog id="snapshot-dialog" aria-labelledby="snapshot-title">
     <form id="snapshot-form">
       <div class="dialog-head"><h2 id="snapshot-title">记余额</h2><button class="close" type="button" data-close aria-label="关闭">×</button></div>
-      <p class="help">只改变了的数字。信用卡填欠款。</p>
+      <p class="help">只填有变化的余额，留空沿用原值。还清信用卡填 0。</p>
       <label>日期<input name="day" type="date" required></label>
       <div id="snapshot-rows" class="snapshot-rows"></div>
       <button class="text-action left" type="button" id="snapshot-add-account">＋ 新账户</button>

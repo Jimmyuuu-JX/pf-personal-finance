@@ -5,10 +5,11 @@ const SLIP_KINDS = { salary: '工资', overtime: '加班费', bonus: '奖金' };
 const DOC_ICONS = { payslip: '💼', card_bill: '💳', balances: '💰', other: '📄' };
 const CATEGORIES = ['餐饮', '购物', '交通', '住房', '订阅', '医疗', '娱乐', '人情', '其他'];
 const STATUS = { processing: ['识别中', ''], pending: ['待确认', 'warn'], done: ['已记下', 'good'], dismissed: ['未采用', ''], failed: ['识别失败', 'bad'] };
-const round = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'CNY', maximumFractionDigits: 0 });
-const exact = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'CNY', minimumFractionDigits: 2 });
-const cny = (cents, precise = false) => (precise ? exact : round).format(cents / 100);
-const aud = cents => 'A$' + (cents / 100).toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+const exact = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'CNY' });
+const cny = cents => exact.format(cents / 100);
+const australian = new Intl.NumberFormat('en-AU', { style: 'currency', currency: 'AUD' });
+const aud = cents => australian.format(cents / 100).replace('$', 'A$');
+const amountIn = (currency, cents) => currency === 'AUD' ? aud(cents) : cny(cents);
 const plain = cents => (cents / 100).toFixed(2).replace(/\.00$/, '');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -34,19 +35,6 @@ function formatDay(value, today = state.dashboard?.today) {
   const [y, m, d] = value.split('-').map(Number);
   const prefix = today && Number(today.slice(0, 4)) !== y ? y + '年' : '';
   return `${prefix}${m}月${d}日`;
-}
-
-// 各项取整到元后加起来要正好等于总数取整：先全部向下取整，差的几元给小数最大的几项。
-function wholeYuanSumming(centsList, totalCents) {
-  const floors = centsList.map(cents => Math.floor(cents / 100));
-  let missing = Math.round(totalCents / 100) - floors.reduce((sum, value) => sum + value, 0);
-  const order = centsList.map((cents, index) => [cents - floors[index] * 100, index]).sort((a, b) => b[0] - a[0]);
-  for (const [, index] of order) {
-    if (missing <= 0) break;
-    floors[index] += 1;
-    missing -= 1;
-  }
-  return floors;
 }
 
 function formatMonth(value) {
@@ -115,6 +103,7 @@ function navigate(view) {
     else button.removeAttribute('aria-current');
   }
   window.scrollTo(0, 0);
+  if (view === 'home' && state.dashboard) renderTrend(state.dashboard.recent, true);
   loadView(view).catch(error => toast(error.message));
 }
 
@@ -139,25 +128,26 @@ function renderHome() {
   pending.textContent = `有 ${d.pending_docs} 份资料识别好了，等你确认 →`;
 
   byId('net').textContent = d.latest ? cny(d.latest.net) : '—';
-  const parts = d.latest ? [
-    ['现金（已扣信用卡）', d.latest.emergency], ['投资', d.latest.invest], ['待收回', d.latest.receivable],
-  ].filter(([, cents]) => cents) : [];
-  const shown = wholeYuanSumming(parts.map(([, cents]) => cents), d.latest?.net ?? 0);
-  const cells = parts.map(([label], index) => [label, cny(shown[index] * 100)]);
-  if (d.latest?.aud) cells.push(['澳币', aud(d.latest.aud)]);
-  byId('net-parts').hidden = cells.length < 2;
+  const cells = d.latest ? [
+    ['现金（扣除卡债）', d.latest.emergency], ['投资', d.latest.invest], ['待收回', d.latest.receivable],
+  ].filter(([, cents]) => cents).map(([label, cents]) => [label, cny(cents)]) : [];
+  if (d.latest?.aud) cells.push(['澳币（单列）', aud(d.latest.aud)]);
+  byId('net-parts').hidden = !cells.length;
   byId('net-parts').replaceChildren(...cells.map(([label, value]) => h('div', {}, h('dt', {}, label), h('dd', {}, value))));
-  byId('net-note').textContent = !d.latest ? '还没有数据'
-    : (d.latest.change === null ? '' : `较上次 ${d.latest.change >= 0 ? '+' : '−'}${cny(Math.abs(d.latest.change))} · `) + formatDay(d.latest.day);
+  const change = d.latest?.change;
+  byId('net-note').textContent = !d.latest ? '添加账户，记录第一笔余额'
+    : formatDay(d.latest.day) + ' 更新' + (change === null ? '' : ` · 较上次 ${change >= 0 ? '+' : '−'}${cny(Math.abs(change))}`);
+  renderTrend(d.recent, true);
 
   const { current, target } = d.emergency;
   const percent = target ? Math.max(0, Math.min(100, Math.floor(current / target * 100))) : 0;
-  byId('ef').textContent = percent + '%';
+  byId('ef').textContent = target ? percent + '%' : '未设目标';
+  byId('ef-progress').hidden = !target;
   byId('ef-bar').style.width = percent + '%';
   byId('ef-progress').setAttribute('aria-valuenow', String(percent));
   byId('ef-progress').setAttribute('aria-label', `应急金进度 ${percent}%`);
-  byId('ef-note').textContent = current >= target ? `已攒满 ${cny(target)}`
-    : `${cny(current)} / ${cny(target)}，还差 ${cny(target - current)}`;
+  byId('ef-note').textContent = target ? `${cny(current)} / ${cny(target)}` +
+    (current >= target ? ' · 已达标' : ` · 还差 ${cny(target - current)}`) : `当前 ${cny(current)}，可在更多中设置目标`;
 
   const slip = d.payslip;
   byId('slip-card').hidden = !slip;
@@ -165,7 +155,7 @@ function renderHome() {
     byId('slip').textContent = `${Number(slip.month.slice(5))}月${SLIP_KINDS[slip.kind]}到手 ${cny(slip.net)}`;
     const check = byId('slip-check');
     check.className = 'tag ' + (slip.difference ? 'warn' : 'good');
-    check.textContent = slip.difference ? `和算的差 ${cny(Math.abs(slip.difference))}` : '个税没扣错';
+    check.textContent = slip.difference ? `实发相差 ${cny(Math.abs(slip.difference))}` : '实发与测算一致';
   }
 }
 
@@ -175,18 +165,18 @@ function renderDetails() {
   renderTrend(d.snapshots);
   byId('payslips').replaceChildren(...(d.payslips.length ? d.payslips.map(slip => {
     const diff = slip.net - slip.expected_net;
-    const tag = diff === 0 ? h('span', { class: 'tag good' }, '个税没扣错')
-      : h('span', { class: 'tag warn' }, `到手比算的${diff > 0 ? '多' : '少'} ${cny(Math.abs(diff), true)}`);
+    const tag = diff === 0 ? h('span', { class: 'tag good' }, '实发与测算一致')
+      : h('span', { class: 'tag warn' }, `比测算${diff > 0 ? '多' : '少'} ${cny(Math.abs(diff))}`);
     return h('li', { class: 'item' },
       h('div', { class: 'item-info' }, h('strong', {}, `${formatMonth(slip.month)} ${SLIP_KINDS[slip.kind]}`),
-        h('small', {}, `${formatDay(slip.paid_on)}发${slip.tax === null ? '' : ` · 个税 ${cny(slip.tax, true)}`}`), tag),
-      h('div', { class: 'item-side' }, cny(slip.net, true)),
+        h('small', {}, `${formatDay(slip.paid_on)}发${slip.tax === null ? '' : ` · 个税 ${cny(slip.tax)}`}`), tag),
+      h('div', { class: 'item-side' }, cny(slip.net)),
       h('button', { class: 'icon-button', type: 'button', 'aria-label': '删除这张工资条', onclick: async () => {
         if (!confirm(`删除 ${formatMonth(slip.month)}${SLIP_KINDS[slip.kind]}？`)) return;
         await api('payslips/delete', { id: slip.id });
         await refresh();
       } }, '×'));
-  }) : [h('li', { class: 'empty' }, '把工资条截图扔进来，会自动核对个税。')]));
+  }) : [h('li', { class: 'empty' }, '还没有工资条。')]));
 
   const months = [...new Set(d.card.map(row => row.month))];
   byId('card-panel').hidden = !months.length;
@@ -194,14 +184,22 @@ function renderDetails() {
     if (!months.includes(state.cardMonth)) state.cardMonth = months[0];
     const select = byId('card-month');
     select.replaceChildren(...months.map(value => h('option', { value, selected: value === state.cardMonth }, formatMonth(value))));
-    const rows = d.card.filter(row => row.month === state.cardMonth && row.amount > 0).sort((a, b) => b.amount - a.amount);
-    const max = Math.max(...rows.map(row => row.amount), 1);
-    byId('card-cats').replaceChildren(...rows.map(row => {
-      const bar = h('span');
-      bar.style.width = (row.amount / max * 100) + '%';
-      return h('li', { class: 'bar-row' },
-        h('div', {}, h('span', {}, `${row.category} · ${row.count} 笔`), h('strong', {}, row.currency === 'AUD' ? aud(row.amount) : cny(row.amount, true))),
-        h('div', { class: 'bar' }, bar));
+    const rows = d.card.filter(row => row.month === state.cardMonth);
+    byId('card-cats').replaceChildren(...['CNY', 'AUD'].flatMap(currency => {
+      const group = rows.filter(row => row.currency === currency).sort((a, b) => b.amount - a.amount);
+      if (!group.length) return [];
+      const total = group.reduce((sum, row) => sum + row.amount, 0);
+      const max = Math.max(...group.map(row => Math.abs(row.amount)), 1);
+      return [
+        h('li', { class: 'panel-head subtotal' }, currency === 'AUD' ? '澳币合计' : '人民币合计', h('strong', {}, amountIn(currency, total))),
+        ...group.map(row => {
+          const bar = h('span');
+          bar.style.width = (Math.abs(row.amount) / max * 100) + '%';
+          return h('li', { class: 'bar-row' },
+            h('div', {}, h('span', {}, `${row.category} · ${row.count} 笔`), h('strong', {}, amountIn(currency, row.amount))),
+            h('div', { class: row.amount < 0 ? 'bar refund' : 'bar' }, bar));
+        }),
+      ];
     }));
   }
 }
@@ -211,11 +209,11 @@ function niceStep(raw) {
   return [1, 2, 2.5, 5, 10].map(n => n * power).find(n => n >= raw) ?? power * 10;
 }
 
-function renderTrend(points) {
-  const box = byId('trend');
+function renderTrend(points, compact = false) {
+  const box = byId(compact ? 'recent' : 'trend');
   box.replaceChildren();
   if (points.length < 2) {
-    box.append(h('p', { class: 'empty' }, '记两次余额后显示走势。'));
+    box.append(h('p', { class: 'empty' }, '记录两个不同日期的余额，就能看到变化。'));
     return;
   }
   const NS = 'http://www.w3.org/2000/svg';
@@ -225,17 +223,19 @@ function renderTrend(points) {
     return node;
   };
   const width = Math.max(280, box.clientWidth || 320);
-  const height = 190;
-  const pad = { left: 44, right: 14, top: 34, bottom: 26 };
+  const height = compact ? (matchMedia('(min-width: 840px)').matches ? 210 : 112) : 200;
+  const pad = { left: 56, right: 10, top: compact ? 10 : 36, bottom: 26 };
   const xs = points.map(point => Date.parse(point.day));
   const ys = points.map(point => point.net / 100);
-  const step = niceStep((Math.max(...ys) - Math.min(...ys)) / 3 || 1000);
+  const step = Math.max(0.01, niceStep((Math.max(...ys) - Math.min(...ys)) / 3 || 1000));
   const low = Math.floor(Math.min(...ys) / step) * step;
   let high = Math.ceil(Math.max(...ys) / step) * step;
   if (high === low) high += step;
   const sx = value => pad.left + (value - xs[0]) / (xs.at(-1) - xs[0] || 1) * (width - pad.left - pad.right);
   const sy = value => pad.top + (1 - (value - low) / (high - low)) * (height - pad.top - pad.bottom);
-  const label = value => Math.abs(value) >= 10000 ? (value / 10000).toFixed(value % 10000 ? 1 : 0) + '万' : String(value);
+  const label = value => Math.abs(value) >= 10000 && step >= 1000
+    ? Number((value / 10000).toFixed(2)) + '万' : String(Number(value.toFixed(2)));
+  pad.left = Math.max(label(low).length, label(high).length, label(low + step).length) * 6.6 + 12;
   const svg = svgNode('svg', { viewBox: `0 0 ${width} ${height}`, role: 'img', 'aria-label': `净资产走势，从 ${cny(points[0].net)} 到 ${cny(points.at(-1).net)}` });
   for (let value = low; value <= high + 1e-6; value += step) {
     svg.append(svgNode('line', { class: 'grid', x1: pad.left, x2: width - pad.right, y1: sy(value), y2: sy(value) }));
@@ -251,6 +251,12 @@ function renderTrend(points) {
   const path = points.map((point, index) => `${index ? 'L' : 'M'}${sx(xs[index]).toFixed(1)},${sy(ys[index]).toFixed(1)}`).join('');
   svg.append(svgNode('path', { class: 'area', d: `${path}L${sx(xs.at(-1))},${sy(low)}L${sx(xs[0])},${sy(low)}Z` }));
   svg.append(svgNode('path', { class: 'line', d: path }));
+  if (compact) {
+    const last = points.length - 1;
+    svg.append(svgNode('circle', { class: 'dot', cx: sx(xs[last]), cy: sy(ys[last]), r: 4.5 }));
+    box.append(svg);
+    return;
+  }
   const cross = svgNode('line', { class: 'cross', y1: pad.top - 4, y2: height - pad.bottom });
   svg.append(cross);
   points.forEach((point, index) => svg.append(svgNode('circle', { class: 'dot', cx: sx(xs[index]), cy: sy(ys[index]), r: 4 })));
@@ -261,7 +267,7 @@ function renderTrend(points) {
     cross.setAttribute('x2', x);
     tip.textContent = `${formatDay(points[index].day)} ${cny(points[index].net)}`;
     const scale = box.clientWidth / width;
-    tip.style.left = Math.min(Math.max(x * scale, 62), box.clientWidth - 62) + 'px';
+    tip.style.left = Math.min(Math.max(x * scale, tip.offsetWidth / 2), box.clientWidth - tip.offsetWidth / 2) + 'px';
   };
   svg.addEventListener('pointermove', event => {
     const rect = svg.getBoundingClientRect();
@@ -282,15 +288,25 @@ function renderDocs(docs) {
   const list = byId('docs');
   byId('docs-panel').hidden = !docs.length && !state.features.ai;
   if (!docs.length) {
-    list.replaceChildren(h('li', { class: 'empty' }, '还没有记录。点下面的「扔进来」试试：截一张工资条或账单，或者说一句余额。'));
+    byId('expand-docs').hidden = true;
+    list.replaceChildren(h('li', { class: 'empty' }, '还没有记录。点「扔进来」上传账单或输入余额。'));
     return;
   }
-  list.replaceChildren(...docs.map(doc => {
+  const expand = byId('expand-docs');
+  expand.hidden = docs.length <= 3;
+  const expanded = expand.getAttribute('aria-expanded') === 'true';
+  expand.textContent = expanded ? '收起记录' : `展开记录（${docs.length}）`;
+  expand.onclick = () => {
+    expand.setAttribute('aria-expanded', String(!expanded));
+    renderDocs(docs);
+    if (expanded) byId('docs-panel').scrollIntoView();
+  };
+  list.replaceChildren(...docs.slice(0, expanded ? docs.length : 3).map(doc => {
     const [statusText, tone] = STATUS[doc.status];
     const when = new Date(doc.created);
     const time = `${when.getMonth() + 1}月${when.getDate()}日 ${String(when.getHours()).padStart(2, '0')}:${String(when.getMinutes()).padStart(2, '0')}`;
     const preview = h('span', { class: 'doc-icon', 'aria-hidden': 'true' }, DOC_ICONS[doc.kind] ?? DOC_ICONS.other);
-    return h('li', {}, h('button', { class: 'doc', type: 'button', onclick: () => openDoc(doc.id) }, preview,
+    return h('li', {}, h('button', { class: 'doc', type: 'button', onclick: () => openDoc(doc.id).catch(error => toast(error.message)) }, preview,
       h('span', { class: 'doc-text' }, h('strong', {}, doc.summary || doc.input || '图片资料'),
         h('small', {}, time, h('span', { class: 'tag ' + tone }, statusText)))));
   }));
@@ -336,8 +352,7 @@ async function openDoc(id) {
 function openDropDialog() {
   const form = byId('drop-form');
   form.reset();
-  state.images = [];
-  renderThumbs();
+  clearImages();
   showError(form, '');
   setDropStage('compose');
   byId('mic').hidden = !Speech;
@@ -349,6 +364,12 @@ function setDropStage(stage) {
   byId('drop-form').hidden = stage !== 'compose';
   byId('drop-wait').hidden = stage !== 'wait';
   byId('drop-review').hidden = stage !== 'review';
+}
+
+function clearImages() {
+  for (const image of state.images) URL.revokeObjectURL(image.url);
+  state.images = [];
+  renderThumbs();
 }
 
 function renderThumbs() {
@@ -390,10 +411,12 @@ async function prepareImage(file) {
 async function addImages(files) {
   const form = byId('drop-form');
   showError(form, '');
+  const images = state.images;
   for (const file of files) {
     if (!file.type.startsWith('image/')) continue;
     try {
       for (const blob of await prepareImage(file)) {
+        if (images !== state.images) return;
         if (state.images.length >= 10) throw new Error('一次最多 10 张图片');
         state.images.push({ blob, url: URL.createObjectURL(blob) });
       }
@@ -434,7 +457,7 @@ function toggleListening() {
   recognition.onend = () => {
     recognition = null;
     mic.setAttribute('aria-pressed', 'false');
-    mic.textContent = '🎤 说话';
+    mic.textContent = '语音输入';
   };
   try {
     recognition.start();
@@ -456,8 +479,9 @@ async function submitDrop(event) {
   if (!text && !state.images.length) return showError(form, '说一句，或者放一张图片。');
   const submit = form.querySelector('[type="submit"]');
   await busy(submit, async () => {
+    const batch = state.images;
     const { id } = await api('inbox', { text, images: await encodeImages() });
-    waitFor(id);
+    waitFor(id, batch === state.images);
   }).catch(error => showError(form, error.message));
 }
 
@@ -466,9 +490,11 @@ function encodeImages() {
   return Promise.all(state.images.map(async image => ({ mime: 'image/jpeg', data: await toBase64(image.blob) })));
 }
 
-async function waitFor(id) {
-  state.waiting = id;
-  setDropStage('wait');
+async function waitFor(id, watch = true) {
+  if (watch) {
+    state.waiting = id;
+    setDropStage('wait');
+  }
   const dialog = byId('drop-dialog');
   for (let attempt = 0; attempt < 90; attempt += 1) {
     await sleep(attempt < 5 ? 1200 : 2000);
@@ -476,11 +502,16 @@ async function waitFor(id) {
     try {
       doc = await api('docs/' + id);
     } catch {
+      if (byId('workspace').hidden) return;
       continue;
     }
     if (doc.status === 'processing') continue;
     const watching = dialog.open && state.waiting === id;
-    if (watching) showReview(doc);
+    if (watching && ['pending', 'failed'].includes(doc.status)) showReview(doc);
+    else if (watching) {
+      dialog.close();
+      toast('这份资料已经处理过');
+    }
     else if (doc.status === 'pending') toast('资料识别好了，在首页确认');
     refresh().catch(() => {});
     return;
@@ -562,13 +593,28 @@ function actionCard(action) {
     card.append(field('哪张卡', action, 'card', { options }));
     if (action.duplicates) card.append(h('p', { class: 'help' }, `其中 ${action.duplicates} 笔之前记过，会自动跳过。`));
     const list = h('div');
+    const summary = h('p', { class: 'help bill-total' });
+    const updateTotal = () => {
+      const totals = new Map();
+      for (const item of action.items) {
+        const raw = item.amount.replace(/[,，¥￥\s]/g, '').replace(/^A\$/, '');
+        if (!/^-?\d{1,10}(\.\d{1,2})?$/.test(raw)) {
+          summary.textContent = '请核对金额';
+          return;
+        }
+        totals.set(item.currency, (totals.get(item.currency) ?? 0) + Math.round(Number(raw) * 100));
+      }
+      summary.textContent = action.items.length
+        ? `${action.items.length} 笔 · ${[...totals].map(([unit, cents]) => amountIn(unit, cents)).join(' / ')}`
+        : '没有明细，请取消采用这份账单';
+    };
     const draw = () => {
-      const total = action.items.reduce((sum, item) => sum + Number(item.amount || 0), 0);
-      list.replaceChildren(h('p', { class: 'help' }, `${action.items.length} 笔，合计 ${exact.format(total)}。`),
+      updateTotal();
+      list.replaceChildren(summary,
         ...action.items.map((item, index) => {
           return h('div', { class: 'bill-row' },
             h('div', {}, item.merchant, h('small', { class: 'help' }, ' ' + formatDay(item.day) + (item.currency === 'AUD' ? ' · 澳币' : ''))),
-            h('input', { type: 'text', inputMode: 'decimal', value: item.amount, 'aria-label': item.merchant + ' 金额', oninput: event => { item.amount = event.target.value.trim(); } }),
+            h('input', { type: 'text', inputMode: 'decimal', value: item.amount, 'aria-label': item.merchant + ' 金额', oninput: event => { item.amount = event.target.value.trim(); updateTotal(); } }),
             h('div', { class: 'bill-controls' },
               h('select', { 'aria-label': '分类', onchange: event => { item.category = event.target.value; } },
                 ...CATEGORIES.map(value => h('option', { value, selected: value === item.category }, value))),
@@ -609,33 +655,68 @@ async function confirmReview() {
 }
 
 async function dismissReview() {
-  await api('docs/dismiss', { id: state.review.id }).catch(() => {});
+  await api('docs/dismiss', { id: state.review.id });
   byId('drop-dialog').close();
   await refresh();
 }
 
 // 记余额
-async function openSnapshot() {
-  state.more = await api('more');
+function balanceRow(account) {
+  const previous = account.balance;
+  return h('label', { class: 'balance-row' },
+    h('div', {}, account.name, h('small', {}, `${KIND_NAMES[account.kind]} · ${account.currency}${account.kind === 'card' ? ' · 填欠款' : ''}`)),
+    h('input', { type: 'text', inputMode: 'decimal', name: 'acct-' + account.id,
+      placeholder: plain(account.kind === 'card' ? -previous : previous), 'data-previous': previous }));
+}
+
+let balanceRequest = 0;
+async function loadBalances() {
+  const request = ++balanceRequest;
   const form = byId('snapshot-form');
-  form.reset();
+  const day = form.elements.day.value;
+  const rows = byId('snapshot-rows');
+  const save = form.querySelector('[type="submit"]');
+  save.disabled = true;
+  byId('snapshot-add-account').disabled = true;
+  rows.hidden = true;
   showError(form, '');
+  if (!day) return;
+  const { accounts } = await api('more?day=' + encodeURIComponent(day));
+  if (request !== balanceRequest || form.elements.day.value !== day || !byId('snapshot-dialog').open) return;
+  byId('snapshot-add-account').disabled = false;
+  rows.hidden = false;
+  const active = accounts.filter(a => !a.archived);
+  const inputs = active.map(account => {
+    const row = balanceRow(account);
+    row.querySelector('input').value = form.elements['acct-' + account.id]?.value ?? '';
+    return row;
+  });
+  rows.replaceChildren(...(active.length ? inputs : [h('p', { class: 'help' }, '先添加一个账户，比如「支付宝」。')]));
+  save.disabled = !active.length;
+}
+
+function openSnapshot() {
+  const form = byId('snapshot-form');
+  byId('snapshot-rows').replaceChildren();
   form.elements.day.value = state.dashboard.today;
-  const accounts = state.more.accounts.filter(account => !account.archived);
-  byId('snapshot-rows').replaceChildren(...(accounts.length ? accounts.map(account => h('label', { class: 'balance-row' },
-    h('div', {}, account.name, h('small', {}, `${KIND_NAMES[account.kind]}${account.currency === 'AUD' ? ' · 澳币' : ''}${account.kind === 'card' ? ' · 填欠款' : ''}`)),
-    h('input', { type: 'text', inputMode: 'decimal', name: 'acct-' + account.id, value: plain(account.kind === 'card' ? -account.balance : account.balance) })))
-    : [h('p', { class: 'help' }, '先添加一个账户，比如「支付宝」。')]));
   byId('snapshot-dialog').showModal();
+  loadBalances().catch(error => showError(form, error.message));
 }
 
 async function saveSnapshot(event) {
   event.preventDefault();
   const form = byId('snapshot-form');
-  const items = [...form.querySelectorAll('input[name^="acct-"]')].map(input => ({ account: input.name.slice(5), amount: input.value.trim() || '0' }));
+  if (form.querySelector('[type="submit"]').disabled) return;
+  const items = [...form.querySelectorAll('input[name^="acct-"]')].filter(input => input.value.trim())
+    .map(input => ({ account: input.name.slice(5), amount: input.value.trim(), previous: Number(input.dataset.previous) }));
   await busy(form.querySelector('[type="submit"]'), async () => {
     const day = form.elements.day.value;
-    await api('snapshots', { day, items });
+    form.elements.day.disabled = true;
+    try {
+      await api('snapshots', { day, items });
+    } finally {
+      form.elements.day.disabled = false;
+    }
     byId('snapshot-dialog').close();
     await refresh();
     toast('余额记好了');
@@ -645,11 +726,12 @@ async function saveSnapshot(event) {
 // 更多
 function renderMore() {
   const { accounts, settings } = state.more;
-  byId('account-list').replaceChildren(...(accounts.length ? accounts.map(account => h('li', { class: 'item clickable', onclick: () => openAccount(account) },
+  byId('account-list').replaceChildren(...(accounts.length ? accounts.map(account => h('li', {}, h('button', { type: 'button', class: 'item clickable', onclick: () => openAccount(account) },
     h('div', { class: 'item-info' }, h('strong', {}, account.name, h('span', { class: 'tag' }, KIND_NAMES[account.kind]), account.archived ? h('span', { class: 'tag' }, '已隐藏') : null)),
-    h('div', { class: 'item-side' }, account.kind === 'card' && account.balance < 0 ? '欠 ' : '', account.currency === 'AUD' ? aud(Math.abs(account.balance)) : cny(account.kind === 'card' ? Math.abs(account.balance) : account.balance, true))))
+    h('div', { class: 'item-side' }, account.kind === 'card' && account.balance < 0 ? '欠 ' : '', amountIn(account.currency, account.kind === 'card' ? Math.abs(account.balance) : account.balance)))))
     : [h('li', { class: 'empty' }, '还没有账户。')]));
   const form = byId('settings-form');
+  if (form.dataset.editing) return;
   form.elements.ef_target.value = plain(settings.ef_target);
   form.elements.special_monthly.value = plain(settings.special_monthly);
 }
@@ -679,7 +761,7 @@ async function quickCopyContext() {
     } else {
       await navigator.clipboard.writeText(await text);
     }
-    toast('已复制，粘贴到豆包或 Gemini 就能接着聊');
+    toast('已复制，粘贴到 AI 对话即可');
   } catch {
     byId('context-text').textContent = await text;
     byId('context-dialog').showModal();
@@ -701,6 +783,9 @@ async function copyContext() {
 }
 
 function showLogin() {
+  for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
+  delete byId('settings-form').dataset.editing;
+  byId('toast').hidden = true;
   byId('workspace').hidden = true;
   byId('dock').hidden = true;
   byId('login-screen').hidden = false;
@@ -723,10 +808,11 @@ function bind() {
   byId('drop-dialog').addEventListener('close', () => {
     stopListening();
     state.waiting = null;
+    clearImages();
   });
   byId('open-drop').addEventListener('click', () => {
     openDropDialog();
-    if (!state.more) api('more').then(more => { state.more = more; }).catch(() => {});
+    api('more').then(more => { state.more = more; }).catch(() => {});
   });
   byId('drop-form').addEventListener('submit', submitDrop);
   byId('pick-images').addEventListener('change', event => {
@@ -742,20 +828,16 @@ function bind() {
   });
   byId('mic').addEventListener('click', toggleListening);
   byId('review-confirm').addEventListener('click', confirmReview);
-  byId('review-dismiss').addEventListener('click', dismissReview);
+  byId('review-dismiss').addEventListener('click', () => dismissReview().catch(error => showError(byId('drop-review'), error.message)));
   byId('nudge').addEventListener('click', openSnapshot);
-  byId('open-snapshot').addEventListener('click', () => openSnapshot().catch(error => toast(error.message)));
-  byId('pending-banner').addEventListener('click', async () => {
-    const { docs } = await api('docs');
-    const doc = docs.find(item => item.status === 'pending');
-    if (doc) await openDoc(doc.id);
+  byId('open-snapshot').addEventListener('click', openSnapshot);
+  byId('pending-banner').addEventListener('click', () => {
+    openDoc(state.dashboard.pending_id).catch(error => toast(error.message));
   });
-  byId('snapshot-form').addEventListener('submit', saveSnapshot);
-  byId('snapshot-add-account').addEventListener('click', () => {
-    byId('snapshot-dialog').close();
-    openAccount();
-    byId('account-form').dataset.reopen = 'snapshot';
-  });
+  const snapshot = byId('snapshot-form');
+  snapshot.addEventListener('submit', saveSnapshot);
+  snapshot.elements.day.addEventListener('change', () => loadBalances().catch(error => showError(snapshot, error.message)));
+  byId('snapshot-add-account').addEventListener('click', () => openAccount());
   byId('copy-context').addEventListener('click', () => quickCopyContext().catch(error => toast(error.message)));
   byId('context-copy').addEventListener('click', copyContext);
   byId('card-month').addEventListener('change', event => {
@@ -768,22 +850,30 @@ function bind() {
     const form = event.target;
     const data = { name: form.elements.name.value, kind: form.elements.kind.value, currency: form.elements.currency.value };
     await busy(form.querySelector('[type="submit"]'), async () => {
-      if (form.dataset.id) await api('accounts/update', { ...data, id: form.dataset.id, archived: form.elements.archived.checked });
-      else await api('accounts', data);
-      byId('account-dialog').close();
-      if (form.dataset.reopen === 'snapshot') {
-        form.dataset.reopen = '';
-        await openSnapshot();
+      if (form.dataset.id) {
+        await api('accounts/update', { ...data, id: form.dataset.id, archived: form.elements.archived.checked });
+      } else {
+        const { id } = await api('accounts', data);
+        if (byId('snapshot-dialog').open) {
+          const rows = byId('snapshot-rows');
+          rows.querySelector('.help')?.remove();
+          rows.append(balanceRow({ ...data, id, balance: 0 }));
+          snapshot.querySelector('[type="submit"]').disabled = false;
+        }
       }
+      byId('account-dialog').close();
+      if (byId('snapshot-dialog').open) byId('snapshot-rows').lastElementChild.querySelector('input').focus();
       await refresh();
     }).catch(error => showError(form, error.message));
   });
+  byId('settings-form').addEventListener('input', event => { event.currentTarget.dataset.editing = 'true'; });
   byId('settings-form').addEventListener('submit', async event => {
     event.preventDefault();
     const form = event.target;
     showError(form, '');
     await busy(form.querySelector('[type="submit"]'), async () => {
       await api('settings', { ef_target: form.elements.ef_target.value.trim(), special_monthly: form.elements.special_monthly.value.trim() });
+      delete form.dataset.editing;
       toast('设置已保存');
       await refresh();
     }).catch(error => showError(form, error.message));
@@ -817,7 +907,10 @@ function bind() {
   let resizeTimer;
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => { if (state.view === 'details' && state.details) renderTrend(state.details.snapshots); }, 200);
+    resizeTimer = setTimeout(() => {
+      if (state.view === 'details' && state.details) renderTrend(state.details.snapshots);
+      if (state.view === 'home' && state.dashboard) renderTrend(state.dashboard.recent, true);
+    }, 200);
   });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && !byId('workspace').hidden) refresh().catch(() => {});
