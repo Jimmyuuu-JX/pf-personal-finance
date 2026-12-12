@@ -14,7 +14,7 @@ const brokenImage = 'sha256:' + '3'.repeat(64);
 
 function hostCommand() {
   const assert = require('node:assert/strict');
-  const { readFileSync, existsSync, writeFileSync } = require('node:fs');
+  const { readFileSync, existsSync, statSync, writeFileSync } = require('node:fs');
   const { spawnSync } = require('node:child_process');
   const { basename, join } = require('node:path');
   const [binary, ...args] = process.argv.slice(1);
@@ -70,6 +70,9 @@ function hostCommand() {
     if (args.includes('build')) {
       assert(existsSync(join(source, 'compose.yaml')));
       assert(!existsSync(join(source, '.env')));
+      assert.equal(statSync(source).mode & 0o077, 0);
+      assert(statSync(join(source, 'server.mjs')).mode & 0o004, '容器用户需要读到服务端源码');
+      assert(statSync(join(source, 'public', 'index.html')).mode & 0o004, '容器用户需要读到页面');
       assert.equal(readFileSync(join(source, 'release.txt'), 'utf8'), state.expectedContent);
       state.builds += 1;
     }
@@ -101,10 +104,13 @@ test('发布校验 GitHub 版本，沿用原数据卷，失败回到上一版', 
     await writeFile(join(site, 'compose.yaml'), compose);
     await writeFile(join(site, '.env'), 'LEDGER_PUBLIC_URL=https://finance.test\n');
     await writeFile(join(upstream, 'compose.yaml'), compose);
+    await writeFile(join(upstream, 'server.mjs'), 'export {};\n');
+    await mkdir(join(upstream, 'public'));
+    await writeFile(join(upstream, 'public', 'index.html'), '<title>发布验证</title>\n');
     git(upstream, 'init', '--quiet', '-b', 'main');
     const commit = async content => {
       await writeFile(join(upstream, 'release.txt'), content);
-      git(upstream, 'add', '--', 'compose.yaml', 'release.txt');
+      git(upstream, 'add', '--', 'compose.yaml', 'release.txt', 'server.mjs', 'public/index.html');
       git(upstream, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
         '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '--quiet', '-m', content);
       return git(upstream, 'rev-parse', 'HEAD');

@@ -74,7 +74,8 @@ if [[ $previous_dir == "$state_dir/releases/$release_sha".* ]]; then
   exit 0
 fi
 release_dir=$(mktemp -d "$state_dir/releases/$release_sha.XXXXXXXX")
-git -C "$source_repo" archive "$release_sha" | tar -x -C "$release_dir"
+# Docker COPY preserves source file modes for the unprivileged Node user.
+git -C "$source_repo" archive "$release_sha" | tar -x --same-permissions --no-same-owner -C "$release_dir"
 
 # Explicit external mount keeps Compose from creating a fresh ledger volume.
 override=$state_dir/compose.release.yaml
