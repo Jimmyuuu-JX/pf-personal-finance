@@ -35,10 +35,9 @@
         <button class="nudge" id="nudge" type="button" hidden></button>
         <button class="nudge pending" id="pending-banner" type="button" hidden></button>
         <article class="hero">
-          <p>净资产</p>
+          <p>净资产（人民币）</p>
           <strong id="net">—</strong>
           <dl class="net-parts" id="net-parts" hidden></dl>
-          <p class="net-aud" id="net-aud" hidden></p>
           <div class="hero-bottom"><span id="net-note"></span><button class="hero-action" id="open-snapshot" type="button">记余额</button></div>
         </article>
         <article class="stat">
@@ -73,7 +72,7 @@
         <header class="top"><h1 id="more-title">更多</h1></header>
         <section class="panel" id="docs-panel" hidden>
           <div class="panel-head"><h2>扔进来的记录</h2></div>
-          <p class="help">识别出了什么、记了哪些数。图片识别完就丢弃，不保存。</p>
+          <p class="help">每次扔进来的资料和记下的数。图片不留存。</p>
           <ul id="docs" class="docs"></ul>
         </section>
         <section class="panel">
@@ -115,7 +114,7 @@
         <label class="tool">🖼 图片<input id="pick-images" type="file" accept="image/*" multiple hidden></label>
       </div>
       <p class="help" id="mic-help" hidden>也可以用手机键盘上的麦克风语音输入。</p>
-      <p class="help">工资条、个税、信用卡账单、余额截图都可以。文字和图片会发给 AI 识别，图片识别完不保存，确认后才记账。</p>
+      <p class="help">工资条、个税、信用卡账单、余额截图都可以。内容会发给 AI 识别，你确认后才记账，图片不留存。</p>
       <p class="error" role="alert" hidden></p>
       <button class="primary submit" type="submit">整理</button>
     </form>

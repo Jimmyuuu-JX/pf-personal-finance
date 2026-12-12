@@ -405,7 +405,7 @@ export function openStore(path) {
         lines.push(`| ${account.name} | ${KINDS[account.kind]} | ${fmt(amount)} ${account.currency === 'AUD' ? 'AUD' : ''} |`);
       }
       lines.push(`| 人民币净资产 | | ${fmt(latest.net)} |`, '');
-      if (latest.aud) lines.push(`另有澳币 ${fmt(latest.aud)} AUD，没有折算进人民币净资产。`, '');
+      if (latest.aud) lines.push(`澳币 ${fmt(latest.aud)} AUD，单独计，不含在人民币净资产里。`, '');
       lines.push('## 应急金', `目标 ${fmt(target)}，口径 = 人民币现金 − 信用卡欠款，不含投资和澳币。当前 ${fmt(latest.emergency)}。`, '');
     }
     const slips = payslips().slice(-6).toReversed();

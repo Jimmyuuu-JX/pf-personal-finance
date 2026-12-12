@@ -44,7 +44,6 @@ h2 { font-size: 16px; }
 .hero strong { display: block; font-size: 42px; letter-spacing: -.05em; margin: 6px 0 16px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .net-parts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; margin: -4px 0 14px; }
 .net-parts dt { font-size: 12px; color: #b9cfbf; }
-.net-aud { margin: -6px 0 14px; font-size: 12px; color: #b9cfbf; }
 .net-parts dd { margin: 2px 0 0; font-size: 16px; font-weight: 650; font-variant-numeric: tabular-nums; }
 .hero-bottom { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; color: #dbeade; border-top: 1px solid #ffffff2e; padding-top: 12px; }
 .hero-action { border: 0; border-radius: 999px; background: var(--lime); color: var(--pine); font-weight: 750; padding: 9px 16px; min-height: 40px; }

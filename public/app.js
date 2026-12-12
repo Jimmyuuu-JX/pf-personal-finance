@@ -142,11 +142,11 @@ function renderHome() {
   const parts = d.latest ? [
     ['现金（已扣信用卡）', d.latest.emergency], ['投资', d.latest.invest], ['待收回', d.latest.receivable],
   ].filter(([, cents]) => cents) : [];
-  byId('net-parts').hidden = parts.length < 2;
   const shown = wholeYuanSumming(parts.map(([, cents]) => cents), d.latest?.net ?? 0);
-  byId('net-parts').replaceChildren(...parts.map(([label], index) => h('div', {}, h('dt', {}, label), h('dd', {}, cny(shown[index] * 100)))));
-  byId('net-aud').hidden = !d.latest?.aud;
-  byId('net-aud').textContent = d.latest?.aud ? `另有澳币 ${aud(d.latest.aud)}，汇率拿不准，没有折算进上面的人民币。` : '';
+  const cells = parts.map(([label], index) => [label, cny(shown[index] * 100)]);
+  if (d.latest?.aud) cells.push(['澳币', aud(d.latest.aud)]);
+  byId('net-parts').hidden = cells.length < 2;
+  byId('net-parts').replaceChildren(...cells.map(([label, value]) => h('div', {}, h('dt', {}, label), h('dd', {}, value))));
   byId('net-note').textContent = !d.latest ? '还没有数据'
     : (d.latest.change === null ? '' : `较上次 ${d.latest.change >= 0 ? '+' : '−'}${cny(Math.abs(d.latest.change))} · `) + formatDay(d.latest.day);
 
@@ -312,7 +312,7 @@ async function openDoc(id) {
     doc.result?.done?.length ? h('ul', { class: 'items' }, ...doc.result.done.map(line => h('li', { class: 'item' }, '✓ ' + line))) : null,
     doc.result?.error ? h('p', { class: 'help' }, '原因：' + doc.result.error) : null,
     doc.input ? h('p', { class: 'doc-input' }, doc.input) : null,
-    doc.images ? h('p', { class: 'help' }, `附带的 ${doc.images} 张图片识别完已丢弃${doc.status === 'failed' || doc.status === 'dismissed' ? '，要重新识别请再扔一次' : ''}。`) : null,
+    doc.images ? h('p', { class: 'help' }, `含 ${doc.images} 张图片（不留存）${doc.status === 'failed' || doc.status === 'dismissed' ? '，重新识别需要重新上传' : ''}`) : null,
   );
   const buttons = byId('doc-buttons');
   buttons.replaceChildren(h('button', { class: 'quiet danger', type: 'button', onclick: async () => {
@@ -481,7 +481,7 @@ async function waitFor(id) {
     if (doc.status === 'processing') continue;
     const watching = dialog.open && state.waiting === id;
     if (watching) showReview(doc);
-    else if (doc.status === 'pending') toast('资料识别好了，回首页点黄条确认');
+    else if (doc.status === 'pending') toast('资料识别好了，在首页确认');
     refresh().catch(() => {});
     return;
   }
@@ -504,7 +504,7 @@ function showReview(doc) {
   if (failed) {
     container.replaceChildren(h('p', { class: 'help' }, doc.result.error ? '原因：' + doc.result.error : '可以重试，或者换一张更清晰的图片。'));
   } else if (!state.review.actions.some(action => action.type !== 'archive')) {
-    container.replaceChildren(h('p', { class: 'help' }, '这份资料不改账本，摘要会存进记录里，图片不保存。'));
+    container.replaceChildren(h('p', { class: 'help' }, '这份资料不涉及记账，摘要已存进记录。'));
   } else {
     container.replaceChildren(...state.review.actions.filter(action => action.type !== 'archive').map(actionCard));
   }
