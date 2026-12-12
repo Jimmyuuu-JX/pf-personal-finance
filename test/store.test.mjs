@@ -69,3 +69,18 @@ test('工资核对按年份重新累计，同日按写入顺序计算', () => {
   assert.deepEqual(s.payslips().map(x => x.expected_tax), [15000, 15000, 30000]);
   assert.equal(s.dashboard().payslip.difference, 15000);
 });
+
+test('双币账单写入的指纹能被回退版本按原顺序重导识别', () => {
+  const store = openStore(':memory:');
+  const card = store.createAccount({ name: '信用卡', currency: 'CNY', kind: 'card' });
+  const payment = { day: '2026-12-01', merchant: '超市', amount: 1200, currency: 'CNY', category: '购物' };
+  const foreign = { ...payment, currency: 'AUD' };
+  store.addCardItems(card, [payment]);
+  assert.deepEqual(store.addCardItems(card, [foreign, payment, foreign]), { added: 2, skipped: 1 });
+  const key = [card, payment.day, payment.amount, payment.merchant];
+  const existing = store.db.prepare('SELECT 1 FROM card_items WHERE fingerprint = ?');
+  for (const nth of [0, 1, 2]) {
+    const fingerprint = createHash('sha256').update((nth ? [...key, nth] : key).join('|')).digest('hex');
+    assert.ok(existing.get(fingerprint), '旧版未识别第 ' + (nth + 1) + ' 笔');
+  }
+});

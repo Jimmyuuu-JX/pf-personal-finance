@@ -132,8 +132,8 @@ export function openStore(path) {
       social = excluded.social, special_cum = excluded.special_cum, tax = excluded.tax, net = excluded.net,
       months = excluded.months, status = excluded.status, note = excluded.note, doc_id = excluded.doc_id`),
     deletePayslip: q('DELETE FROM payslips WHERE id = ?'),
-    cardCount: q(`SELECT COUNT(*) AS n FROM card_items
-      WHERE account_id = ? AND day = ? AND amount = ? AND merchant = ? AND currency = ?`),
+    cardCounts: q(`SELECT currency, COUNT(*) AS n FROM card_items
+      WHERE account_id = ? AND day = ? AND amount = ? AND merchant = ? GROUP BY currency`),
     pendingCount: q("SELECT COUNT(*) AS n FROM docs WHERE status = 'pending'"),
     nextPending: q("SELECT id FROM docs WHERE status = 'pending' ORDER BY created DESC LIMIT 1"),
     insertCardItem: q(`INSERT INTO card_items (id, account_id, day, merchant, amount, currency, category, doc_id, fingerprint)
@@ -320,14 +320,24 @@ export function openStore(path) {
   function newCardItems(accountId, items) {
     const seen = new Map();
     return items.flatMap(item => {
-      // 旧指纹没有币种。按原字段查已有笔数，无需改写历史记录。
-      const fields = [accountId, item.day, item.amount, item.merchant, item.currency];
-      const key = JSON.stringify(fields);
-      if (!seen.has(key)) seen.set(key, { existing: sql.cardCount.get(...fields).n, count: 0 });
+      // 识别重复时按币种分别计数。落库时沿用旧版跨币种的连续序号，让回退版本也能识别。
+      const fields = [accountId, item.day, item.amount, item.merchant];
+      const key = fields.join('|');
+      if (!seen.has(key)) {
+        const counts = sql.cardCounts.all(...fields);
+        seen.set(key, {
+          remaining: new Map(counts.map(row => [row.currency, row.n])),
+          next: counts.reduce((sum, row) => sum + row.n, 0),
+        });
+      }
       const entry = seen.get(key);
-      entry.count++;
-      if (entry.count <= entry.existing) return [];
-      const fingerprint = createHash('sha256').update(key + entry.count).digest('hex');
+      const existing = entry.remaining.get(item.currency) ?? 0;
+      if (existing) {
+        entry.remaining.set(item.currency, existing - 1);
+        return [];
+      }
+      const nth = entry.next++;
+      const fingerprint = createHash('sha256').update(nth ? key + '|' + nth : key).digest('hex');
       return [{ item, fingerprint }];
     });
   }
