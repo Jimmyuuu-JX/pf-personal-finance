@@ -2,16 +2,16 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { openStore } from '../store.mjs';
 
-test('每月花销按最近约 3 个月平均，不被最近一段的偏差带跑', () => {
+test('净资产只加人民币余额，澳币原数单独给出，不出推算的数', () => {
   const store = openStore(':memory:');
-  const cash = store.createAccount({ name: '支付宝', currency: 'CNY', kind: 'cash' });
-  for (const [day, amount] of [['2026-01-01', 100000], ['2026-03-02', 80000], ['2026-04-01', 70000], ['2026-04-11', 65000]]) {
-    store.saveSnapshot({ day, items: [{ account: cash, amount }] });
-  }
-  const { spending } = store.dashboard('2026-04-11');
-  assert.equal(spending.days, 100);
-  assert.equal(spending.total, 35000);
-  assert.equal(spending.monthly, Math.round(35000 / 100 * 30.4));
+  const add = (name, kind, currency = 'CNY') => store.createAccount({ name, currency, kind });
+  const ids = [add('支付宝', 'cash'), add('基金', 'invest'), add('信用卡', 'card'), add('别人欠我', 'receivable'), add('澳币', 'cash', 'AUD')];
+  store.saveSnapshot({ day: '2026-12-12', items: [100000, 30000, -1500, 40000, 17622].map((amount, i) => ({ account: ids[i], amount })) });
+  const { latest, emergency, spending } = store.dashboard('2026-12-12');
+  assert.deepEqual([latest.emergency, latest.invest, latest.receivable, latest.net, latest.aud], [98500, 30000, 40000, 168500, 17622]);
+  assert.deepEqual(emergency, { current: 98500, target: 4500000 });
+  assert.equal(spending, undefined);
+  assert.doesNotMatch(store.contextPack('2026-12-12'), /花销|按 [\d.]+ 折算|约 \d/);
 });
 
 test('同一天同商户同金额的几笔都记下，同一份账单再导一次整份认出', () => {

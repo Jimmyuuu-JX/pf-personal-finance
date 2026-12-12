@@ -175,12 +175,11 @@ test('扔进来识别、确认入账、去重、上下文包、备份恢复', { 
     const dashboard = await get('/api/dashboard');
     assert.equal(dashboard.emergency.current, 3000000 - 120000);
     const { latest } = dashboard;
-    assert.equal(latest.emergency + latest.invest + latest.receivable + latest.aud_cny, latest.net);
+    assert.equal(latest.emergency + latest.invest + latest.receivable, latest.net);
     assert.equal(latest.invest, 100000);
-    assert.equal(latest.aud_cny, 46000);
+    assert.equal(latest.aud, 10000);
     assert.equal(dashboard.payslip.difference, 1000);
-    assert.equal(dashboard.last_period.income, 1665000);
-    assert.equal(dashboard.spending.total, dashboard.last_period.spend);
+    assert.equal(dashboard.spending, undefined);
     const details = await get('/api/details');
     assert.equal(details.payslips[0].tax, 36000);
     assert.equal(details.payslips[0].net - details.payslips[0].expected_net, 1000);

@@ -38,21 +38,15 @@
           <p>净资产</p>
           <strong id="net">—</strong>
           <dl class="net-parts" id="net-parts" hidden></dl>
+          <p class="net-aud" id="net-aud" hidden></p>
           <div class="hero-bottom"><span id="net-note"></span><button class="hero-action" id="open-snapshot" type="button">记余额</button></div>
         </article>
-        <div class="pair">
-          <article class="stat">
-            <p>每月花销</p>
-            <strong id="spend">—</strong>
-            <small id="spend-note"></small>
-          </article>
-          <article class="stat">
-            <p>应急金</p>
-            <strong id="ef">—</strong>
-            <div class="progress" role="progressbar" id="ef-progress" aria-valuemin="0" aria-valuemax="100"><span id="ef-bar"></span></div>
-            <small id="ef-note"></small>
-          </article>
-        </div>
+        <article class="stat">
+          <p>应急金</p>
+          <strong id="ef">—</strong>
+          <div class="progress" role="progressbar" id="ef-progress" aria-valuemin="0" aria-valuemax="100"><span id="ef-bar"></span></div>
+          <small id="ef-note"></small>
+        </article>
         <button class="slip-card" id="slip-card" type="button" data-nav="details" hidden>
           <span><small>最近一张工资条</small><strong id="slip"></strong></span>
           <span class="tag" id="slip-check"></span>
@@ -64,11 +58,6 @@
         <section class="panel">
           <div class="panel-head"><h2>净资产走势</h2></div>
           <div id="trend" class="chart"></div>
-        </section>
-        <section class="panel">
-          <div class="panel-head"><h2>每段花销</h2></div>
-          <p class="help">两次记余额之间花掉的钱，已经算上这期间到手的工资。房租、澳币花销都在里面。</p>
-          <ul id="periods" class="items"></ul>
         </section>
         <section class="panel">
           <div class="panel-head"><h2>工资条</h2></div>
@@ -95,10 +84,7 @@
           <div class="panel-head"><h2>设置</h2></div>
           <form id="settings-form">
             <label>应急金目标（元）<input name="ef_target" inputmode="decimal" required></label>
-            <div class="form-pair">
-              <label>澳币汇率<input name="aud_rate" inputmode="decimal" required></label>
-              <label>专项附加扣除/月<input name="special_monthly" inputmode="decimal" required></label>
-            </div>
+            <label>每月专项附加扣除（核对个税用）<input name="special_monthly" inputmode="decimal" required></label>
             <p class="error" role="alert" hidden></p>
             <button class="quiet" type="submit">保存设置</button>
           </form>

@@ -140,31 +140,24 @@ function renderHome() {
 
   byId('net').textContent = d.latest ? cny(d.latest.net) : '—';
   const parts = d.latest ? [
-    ['现金（已扣信用卡）', d.latest.emergency], ['投资', d.latest.invest],
-    ['待收回', d.latest.receivable], [`澳币 ${aud(d.latest.aud)}`, d.latest.aud_cny],
+    ['现金（已扣信用卡）', d.latest.emergency], ['投资', d.latest.invest], ['待收回', d.latest.receivable],
   ].filter(([, cents]) => cents) : [];
   byId('net-parts').hidden = parts.length < 2;
   const shown = wholeYuanSumming(parts.map(([, cents]) => cents), d.latest?.net ?? 0);
   byId('net-parts').replaceChildren(...parts.map(([label], index) => h('div', {}, h('dt', {}, label), h('dd', {}, cny(shown[index] * 100)))));
+  byId('net-aud').hidden = !d.latest?.aud;
+  byId('net-aud').textContent = d.latest?.aud ? `另有澳币 ${aud(d.latest.aud)}，汇率拿不准，没有折算进上面的人民币。` : '';
   byId('net-note').textContent = !d.latest ? '还没有数据'
     : (d.latest.change === null ? '' : `较上次 ${d.latest.change >= 0 ? '+' : '−'}${cny(Math.abs(d.latest.change))} · `) + formatDay(d.latest.day);
 
-  if (d.spending) {
-    byId('spend').textContent = cny(d.spending.monthly) + '/月';
-    byId('spend-note').textContent = `近 ${d.spending.days} 天共花 ${cny(d.spending.total)}`;
-  } else {
-    byId('spend').textContent = '—';
-    byId('spend-note').textContent = '记两次余额后自动算';
-  }
-
-  const { current, target, eta } = d.emergency;
+  const { current, target } = d.emergency;
   const percent = target ? Math.max(0, Math.min(100, Math.floor(current / target * 100))) : 0;
   byId('ef').textContent = percent + '%';
   byId('ef-bar').style.width = percent + '%';
   byId('ef-progress').setAttribute('aria-valuenow', String(percent));
   byId('ef-progress').setAttribute('aria-label', `应急金进度 ${percent}%`);
   byId('ef-note').textContent = current >= target ? `已攒满 ${cny(target)}`
-    : `${cny(current)} / ${cny(target)}${eta ? ` · 约 ${formatMonth(eta)}攒满` : ''}`;
+    : `${cny(current)} / ${cny(target)}，还差 ${cny(target - current)}`;
 
   const slip = d.payslip;
   byId('slip-card').hidden = !slip;
@@ -180,12 +173,6 @@ function renderHome() {
 function renderDetails() {
   const d = state.details;
   renderTrend(d.snapshots);
-  byId('periods').replaceChildren(...(d.periods.length ? d.periods.map(period => h('li', { class: 'item' },
-    h('div', { class: 'item-info' }, h('strong', {}, `${formatDay(period.from)} → ${formatDay(period.to)}`),
-      h('small', {}, `${period.days} 天 · 到手工资 ${cny(period.income)}`)),
-    h('div', { class: 'item-side' }, cny(period.spend))))
-    : [h('li', { class: 'empty' }, '记两次余额后，这里会算出每段时间花了多少。')]));
-
   byId('payslips').replaceChildren(...(d.payslips.length ? d.payslips.map(slip => {
     const diff = slip.net - slip.expected_net;
     const tag = diff === 0 ? h('span', { class: 'tag good' }, '个税没扣错')
@@ -651,8 +638,7 @@ async function saveSnapshot(event) {
     await api('snapshots', { day, items });
     byId('snapshot-dialog').close();
     await refresh();
-    const period = state.dashboard.last_period;
-    toast(period?.to === day ? `记好了。${formatDay(period.from)}以来花了 ${cny(period.spend)}` : '余额记好了');
+    toast('余额记好了');
   }).catch(error => showError(form, error.message));
 }
 
@@ -665,7 +651,6 @@ function renderMore() {
     : [h('li', { class: 'empty' }, '还没有账户。')]));
   const form = byId('settings-form');
   form.elements.ef_target.value = plain(settings.ef_target);
-  form.elements.aud_rate.value = settings.aud_rate;
   form.elements.special_monthly.value = plain(settings.special_monthly);
 }
 
@@ -798,7 +783,7 @@ function bind() {
     const form = event.target;
     showError(form, '');
     await busy(form.querySelector('[type="submit"]'), async () => {
-      await api('settings', { ef_target: form.elements.ef_target.value.trim(), aud_rate: form.elements.aud_rate.value.trim(), special_monthly: form.elements.special_monthly.value.trim() });
+      await api('settings', { ef_target: form.elements.ef_target.value.trim(), special_monthly: form.elements.special_monthly.value.trim() });
       toast('设置已保存');
       await refresh();
     }).catch(error => showError(form, error.message));

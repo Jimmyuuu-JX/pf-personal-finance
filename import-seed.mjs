@@ -75,7 +75,6 @@ store.transaction(() => {
   const rent = seed.salary_structure?.special_deductions?.reduce((sum, item) => sum + item.monthly, 0) ?? 0;
   store.saveSettings({
     ef_target: String(seed.emergency_fund?.target ?? 45000),
-    aud_rate: String(seed.aud_wallet?.cny_rate_assumed ?? 4.6),
     special_monthly: String(rent),
   });
 });

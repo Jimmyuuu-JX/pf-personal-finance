@@ -96,7 +96,7 @@ export function openStore(path) {
     CREATE INDEX IF NOT EXISTS docs_created ON docs(created DESC);
     UPDATE docs SET status = 'failed', summary = '识别中断' WHERE status = 'processing';
   `);
-  const defaults = { ef_target: '4500000', aud_rate: '4.6', special_monthly: '0' };
+  const defaults = { ef_target: '4500000', special_monthly: '0' };
   const putDefault = db.prepare('INSERT OR IGNORE INTO settings VALUES (?, ?)');
   for (const [key, value] of Object.entries(defaults)) putDefault.run(key, value);
 
@@ -157,18 +157,15 @@ export function openStore(path) {
   function settings() {
     const raw = Object.fromEntries(sql.settings.all().map(row => [row.key, row.value]));
     return {
-      ef_target: Number(raw.ef_target), aud_rate: Number(raw.aud_rate),
-      special_monthly: Number(raw.special_monthly),
+      ef_target: Number(raw.ef_target), special_monthly: Number(raw.special_monthly),
     };
   }
 
   function saveSettings(data) {
     const values = {
       ef_target: money(data.ef_target),
-      aud_rate: Number(text(String(data.aud_rate), 8)),
       special_monthly: money(data.special_monthly),
     };
-    check(values.aud_rate > 0 && values.aud_rate < 100, '汇率无效');
     transaction(() => {
       for (const [key, value] of Object.entries(values)) sql.putSetting.run(key, String(value));
     });
@@ -229,21 +226,18 @@ export function openStore(path) {
 
   function snapshots() {
     const items = Map.groupBy(sql.snapshotItems.all(), row => row.snapshot_id);
-    const { aud_rate: rate } = settings();
     const byId = new Map(accounts().map(account => [account.id, account]));
     return sql.snapshots.all().map(snapshot => {
       const balances = Object.fromEntries((items.get(snapshot.id) ?? []).map(row => [row.account_id, row.amount]));
-      // 净资产 = 人民币现金（扣信用卡，即应急金口径）+ 投资 + 待收回 + 澳币折人民币
+      // 净资产只算人民币 = 现金（扣信用卡，即应急金口径）+ 投资 + 待收回；澳币不按估计汇率折算，单独列出。
       let emergency = 0;
       let invest = 0;
       let receivable = 0;
       let aud = 0;
-      let audCny = 0;
       for (const [id, amount] of Object.entries(balances)) {
         const account = byId.get(id);
         if (account.currency === 'AUD') {
           aud += amount;
-          audCny += Math.round(amount * rate);
         } else if (account.kind === 'invest') {
           invest += amount;
         } else if (account.kind === 'receivable') {
@@ -252,8 +246,8 @@ export function openStore(path) {
           emergency += amount;
         }
       }
-      const net = emergency + invest + receivable + audCny;
-      return { ...snapshot, balances, net, emergency, invest, receivable, aud, aud_cny: audCny };
+      const net = emergency + invest + receivable;
+      return { ...snapshot, balances, net, emergency, invest, receivable, aud };
     });
   }
 
@@ -366,58 +360,20 @@ export function openStore(path) {
     return sql.docs.all(limit);
   }
 
-  // 分析
-  function periods(list = snapshots()) {
-    const slips = sql.payslips.all();
-    const result = [];
-    for (let index = 1; index < list.length; index += 1) {
-      const from = list[index - 1];
-      const to = list[index];
-      const within = value => value > from.day && value <= to.day;
-      const income = slips.filter(slip => within(slip.paid_on)).reduce((sum, slip) => sum + slip.net, 0);
-      const spend = from.net + income - to.net;
-      result.push({ from: from.day, to: to.day, days: daysBetween(from.day, to.day), income, spend });
-    }
-    return result;
-  }
-
+  // 看板
   function dashboard(now = today()) {
     const list = snapshots();
     const latest = list.at(-1) ?? null;
     const previous = list.at(-2) ?? null;
-    const spans = periods(list);
-    // 每月花销取最近约 3 个月的平均：工资以外的进账、没记的账户和记账时点会让单段花销忽高忽低，时间拉长才能抵消。
-    const window = [];
-    for (const period of spans.toReversed()) {
-      window.push(period);
-      if (window.reduce((sum, item) => sum + item.days, 0) >= 90) break;
-    }
-    const windowDays = window.reduce((sum, item) => sum + item.days, 0);
-    const spent = window.reduce((sum, item) => sum + item.spend, 0);
     const slip = payslips().at(-1);
     const { ef_target: target } = settings();
-    let eta = null;
-    if (latest) {
-      const start = list.find(item => daysBetween(item.day, latest.day) <= 90 && item !== latest);
-      if (start && latest.emergency < target) {
-        const perDay = (latest.emergency - start.emergency) / daysBetween(start.day, latest.day);
-        if (perDay > 0) {
-          const date = new Date(Date.parse(latest.day) + Math.ceil((target - latest.emergency) / perDay) * 86_400_000);
-          eta = date.toISOString().slice(0, 7);
-        }
-      }
-    }
+    // 只给能算准的数：余额相加和工资条核对。花销、攒满日期这类要靠推算的不给。
     return {
       today: now,
       latest: latest && { day: latest.day, net: latest.net, aud: latest.aud, emergency: latest.emergency,
-        invest: latest.invest, receivable: latest.receivable, aud_cny: latest.aud_cny,
+        invest: latest.invest, receivable: latest.receivable,
         days_ago: daysBetween(latest.day, now), change: previous ? latest.net - previous.net : null },
-      spending: windowDays ? {
-        from: window.at(-1).from, to: window[0].to, days: windowDays, total: spent,
-        monthly: Math.round(spent / windowDays * 30.4),
-      } : null,
-      last_period: spans.at(-1) ?? null,
-      emergency: { current: latest?.emergency ?? 0, target, eta },
+      emergency: { current: latest?.emergency ?? 0, target },
       payslip: slip ? { month: slip.month, kind: slip.kind, paid_on: slip.paid_on, net: slip.net,
         difference: slip.net - slip.expected_net } : null,
       pending_docs: docs(20).filter(doc => doc.status === 'pending').length,
@@ -428,7 +384,6 @@ export function openStore(path) {
     const list = snapshots();
     return {
       snapshots: list.map(({ day: when, net, emergency, aud }) => ({ day: when, net, emergency, aud })),
-      periods: periods(list).toReversed(),
       payslips: payslips().toReversed(),
       card: sql.cardMonths.all(),
     };
@@ -436,7 +391,7 @@ export function openStore(path) {
 
   function contextPack(now = today()) {
     const fmt = cents => (cents / 100).toLocaleString('zh-CN', { maximumFractionDigits: 2 });
-    const { aud_rate: rate, ef_target: target } = settings();
+    const { ef_target: target } = settings();
     const list = snapshots();
     const latest = list.at(-1);
     const byId = new Map(accounts().map(account => [account.id, account]));
@@ -449,16 +404,9 @@ export function openStore(path) {
         if ((account.archived || account.kind === 'receivable') && !amount) continue;
         lines.push(`| ${account.name} | ${KINDS[account.kind]} | ${fmt(amount)} ${account.currency === 'AUD' ? 'AUD' : ''} |`);
       }
-      lines.push(`| 净资产 | | 约 ${fmt(latest.net)} 人民币${latest.aud ? `（澳币按 ${rate} 折算）` : ''} |`, '');
+      lines.push(`| 人民币净资产 | | ${fmt(latest.net)} |`, '');
+      if (latest.aud) lines.push(`另有澳币 ${fmt(latest.aud)} AUD，没有折算进人民币净资产。`, '');
       lines.push('## 应急金', `目标 ${fmt(target)}，口径 = 人民币现金 − 信用卡欠款，不含投资和澳币。当前 ${fmt(latest.emergency)}。`, '');
-    }
-    const spans = periods(list).slice(-4).toReversed();
-    if (spans.length) {
-      lines.push('## 花销（按快照倒推：上次净资产 + 期间到手收入 − 本次净资产）');
-      for (const span of spans) {
-        lines.push(`- ${span.from} → ${span.to}（${span.days} 天）：花销 ${fmt(span.spend)}；期间到手收入 ${fmt(span.income)}`);
-      }
-      lines.push('');
     }
     const slips = payslips().slice(-6).toReversed();
     if (slips.length) {
@@ -484,6 +432,6 @@ export function openStore(path) {
     payslipCheck, savePayslip, payslips, deletePayslip: id => sql.deletePayslip.run(id),
     cardDuplicates, addCardItems,
     createDoc, updateDoc, getDoc, docs, deleteDoc: id => sql.deleteDoc.run(id),
-    periods, dashboard, details, contextPack,
+    dashboard, details, contextPack,
   };
 }
