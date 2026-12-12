@@ -386,10 +386,11 @@ export function openStore(path) {
     const latest = list.at(-1) ?? null;
     const previous = list.at(-2) ?? null;
     const spans = periods(list);
+    // 每月花销取最近约 3 个月的平均：工资以外的进账、没记的账户和记账时点会让单段花销忽高忽低，时间拉长才能抵消。
     const window = [];
     for (const period of spans.toReversed()) {
       window.push(period);
-      if (window.reduce((sum, item) => sum + item.days, 0) >= 28) break;
+      if (window.reduce((sum, item) => sum + item.days, 0) >= 90) break;
     }
     const windowDays = window.reduce((sum, item) => sum + item.days, 0);
     const spent = window.reduce((sum, item) => sum + item.spend, 0);
