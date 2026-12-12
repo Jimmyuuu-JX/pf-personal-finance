@@ -1,11 +1,10 @@
 const byId = id => document.getElementById(id);
 const state = { view: 'home', features: {}, dashboard: null, details: null, more: null, review: null, images: [], waiting: null, cardMonth: null };
-const KIND_NAMES = { cash: '现金', invest: '投资', card: '信用卡', receivable: '应收' };
-const LABEL_NAMES = { verified: '已验证', self_reported: '本人陈述', pending: '待确认', research: '研究快照', principle: '既定原则' };
+const KIND_NAMES = { cash: '现金', invest: '投资', card: '信用卡', receivable: '待收回' };
 const SLIP_KINDS = { salary: '工资', overtime: '加班费', bonus: '奖金' };
-const DOC_ICONS = { payslip: '💼', card_bill: '💳', balances: '💰', one_off: '🧾', todo: '✅', other: '📄' };
+const DOC_ICONS = { payslip: '💼', card_bill: '💳', balances: '💰', other: '📄' };
 const CATEGORIES = ['餐饮', '购物', '交通', '住房', '订阅', '医疗', '娱乐', '人情', '其他'];
-const STATUS = { processing: ['识别中', ''], pending: ['待确认', 'warn'], done: ['已归档', 'good'], dismissed: ['未采用', ''], failed: ['识别失败', 'bad'] };
+const STATUS = { processing: ['识别中', ''], pending: ['待确认', 'warn'], done: ['已记下', 'good'], dismissed: ['未采用', ''], failed: ['识别失败', 'bad'] };
 const round = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'CNY', maximumFractionDigits: 0 });
 const exact = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'CNY', minimumFractionDigits: 2 });
 const cny = (cents, precise = false) => (precise ? exact : round).format(cents / 100);
@@ -35,6 +34,19 @@ function formatDay(value, today = state.dashboard?.today) {
   const [y, m, d] = value.split('-').map(Number);
   const prefix = today && Number(today.slice(0, 4)) !== y ? y + '年' : '';
   return `${prefix}${m}月${d}日`;
+}
+
+// 各项取整到元后加起来要正好等于总数取整：先全部向下取整，差的几元给小数最大的几项。
+function wholeYuanSumming(centsList, totalCents) {
+  const floors = centsList.map(cents => Math.floor(cents / 100));
+  let missing = Math.round(totalCents / 100) - floors.reduce((sum, value) => sum + value, 0);
+  const order = centsList.map((cents, index) => [cents - floors[index] * 100, index]).sort((a, b) => b[0] - a[0]);
+  for (const [, index] of order) {
+    if (missing <= 0) break;
+    floors[index] += 1;
+    missing -= 1;
+  }
+  return floors;
 }
 
 function formatMonth(value) {
@@ -87,17 +99,17 @@ async function loadView(view) {
   if (view === 'details') {
     state.details = await api('details');
     renderDetails();
-  } else if (view === 'archive') {
-    renderDocs((await api('docs')).docs);
   } else if (view === 'more') {
-    state.more = await api('more');
+    const [more, { docs }] = await Promise.all([api('more'), api('docs')]);
+    state.more = more;
     renderMore();
+    renderDocs(docs);
   }
 }
 
 function navigate(view) {
   state.view = view;
-  for (const page of ['home', 'details', 'archive', 'more']) byId(page).hidden = page !== view;
+  for (const page of ['home', 'details', 'more']) byId(page).hidden = page !== view;
   for (const button of document.querySelectorAll('.dock [data-nav]')) {
     if (button.dataset.nav === view) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
@@ -114,7 +126,7 @@ function renderHome() {
 
   const nudge = byId('nudge');
   if (!d.latest) {
-    nudge.textContent = '还没有记过余额。点这里记第一次，或者把余额截图扔进来。';
+    nudge.textContent = state.features.ai ? '还没有记过余额。点这里记第一次，或者把余额截图扔进来。' : '还没有记过余额。点这里记第一次。';
     nudge.hidden = false;
   } else if (d.latest.days_ago >= 7) {
     nudge.textContent = `上次记余额是 ${d.latest.days_ago} 天前（${formatDay(d.latest.day)}）。现在记一下？`;
@@ -127,12 +139,19 @@ function renderHome() {
   pending.textContent = `有 ${d.pending_docs} 份资料识别好了，等你确认 →`;
 
   byId('net').textContent = d.latest ? cny(d.latest.net) : '—';
+  const parts = d.latest ? [
+    ['现金（已扣信用卡）', d.latest.emergency], ['投资', d.latest.invest],
+    ['待收回', d.latest.receivable], [`澳币 ${aud(d.latest.aud)}`, d.latest.aud_cny],
+  ].filter(([, cents]) => cents) : [];
+  byId('net-parts').hidden = parts.length < 2;
+  const shown = wholeYuanSumming(parts.map(([, cents]) => cents), d.latest?.net ?? 0);
+  byId('net-parts').replaceChildren(...parts.map(([label], index) => h('div', {}, h('dt', {}, label), h('dd', {}, cny(shown[index] * 100)))));
   byId('net-note').textContent = !d.latest ? '还没有数据'
     : (d.latest.change === null ? '' : `较上次 ${d.latest.change >= 0 ? '+' : '−'}${cny(Math.abs(d.latest.change))} · `) + formatDay(d.latest.day);
 
   if (d.spending) {
     byId('spend').textContent = cny(d.spending.monthly) + '/月';
-    byId('spend-note').textContent = `近 ${d.spending.days} 天倒推${d.spending.one_off ? `，另有一次性 ${cny(d.spending.one_off)}` : ''}`;
+    byId('spend-note').textContent = `近 ${d.spending.days} 天共花 ${cny(d.spending.total)}`;
   } else {
     byId('spend').textContent = '—';
     byId('spend-note').textContent = '记两次余额后自动算';
@@ -147,41 +166,14 @@ function renderHome() {
   byId('ef-note').textContent = current >= target ? `已攒满 ${cny(target)}`
     : `${cny(current)} / ${cny(target)}${eta ? ` · 约 ${formatMonth(eta)}攒满` : ''}`;
 
-  byId('all-todos').textContent = `全部 ${d.todo_count} 条`;
-  const list = byId('next-todos');
-  list.replaceChildren(...(d.todos.length ? d.todos.map(todo => todoRow(todo)) : [h('li', { class: 'empty' }, '没有待办，挺好。')]));
-}
-
-function todoRow(todo, removable = false) {
-  const today = state.dashboard?.today;
-  const repeat = { monthly: '每月', quarterly: '每季度', yearly: '每年' }[todo.repeat];
-  const due = todo.due && (todo.due < today ? h('span', { class: 'tag bad' }, '已过期 ' + formatDay(todo.due))
-    : h('span', { class: 'tag' }, formatDay(todo.due)));
-  const done = h('button', { class: 'checkbox', type: 'button', 'aria-pressed': 'false', 'aria-label': '完成 ' + todo.title });
-  done.addEventListener('click', () => busy(done, async () => {
-    done.setAttribute('aria-pressed', 'true');
-    done.textContent = '✓';
-    await api('todos/update', { id: todo.id, done: true });
-    toast(repeat ? `已完成，下次是 ${formatDay(nextDue(todo))}` : '已完成');
-    await sleep(250);
-    await refresh();
-  }).catch(error => toast(error.message)));
-  const info = h('div', { class: 'item-info' }, h('strong', {}, todo.title, todo.priority ? h('span', { class: 'tag warn' }, '重要') : null),
-    (due || repeat) ? h('small', {}, due, repeat ? ` ${repeat}` : '') : null);
-  const remove = removable && h('button', { class: 'icon-button', type: 'button', 'aria-label': '删除 ' + todo.title, onclick: async () => {
-    if (!confirm(`删除「${todo.title}」？`)) return;
-    await api('todos/delete', { id: todo.id });
-    await refresh();
-  } }, '×');
-  return h('li', { class: 'item' }, done, info, remove);
-}
-
-function nextDue(todo) {
-  const step = { monthly: 1, quarterly: 3, yearly: 12 }[todo.repeat];
-  const [y, m, d] = todo.due.split('-').map(Number);
-  let date = new Date(Date.UTC(y, m - 1 + step, d));
-  while (date.toISOString().slice(0, 10) <= state.dashboard.today) date = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + step, d));
-  return date.toISOString().slice(0, 10);
+  const slip = d.payslip;
+  byId('slip-card').hidden = !slip;
+  if (slip) {
+    byId('slip').textContent = `${Number(slip.month.slice(5))}月${SLIP_KINDS[slip.kind]}到手 ${cny(slip.net)}`;
+    const check = byId('slip-check');
+    check.className = 'tag ' + (slip.difference ? 'warn' : 'good');
+    check.textContent = slip.difference ? `和算的差 ${cny(Math.abs(slip.difference))}` : '个税没扣错';
+  }
 }
 
 // 明细
@@ -190,27 +182,17 @@ function renderDetails() {
   renderTrend(d.snapshots);
   byId('periods').replaceChildren(...(d.periods.length ? d.periods.map(period => h('li', { class: 'item' },
     h('div', { class: 'item-info' }, h('strong', {}, `${formatDay(period.from)} → ${formatDay(period.to)}`),
-      h('small', {}, `${period.days} 天 · 期间到手 ${cny(period.income)}`)),
-    h('div', { class: 'item-side' }, cny(period.spend), period.one_off ? h('small', {}, `含一次性 ${cny(period.one_off)}`) : null)))
+      h('small', {}, `${period.days} 天 · 到手工资 ${cny(period.income)}`)),
+    h('div', { class: 'item-side' }, cny(period.spend))))
     : [h('li', { class: 'empty' }, '记两次余额后，这里会算出每段时间花了多少。')]));
-
-  byId('oneoffs').replaceChildren(...(d.one_offs.length ? d.one_offs.map(item => h('li', { class: 'item' },
-    h('div', { class: 'item-info' }, h('strong', {}, item.item), h('small', {}, formatDay(item.day))),
-    h('div', { class: 'item-side' }, item.currency === 'AUD' ? aud(item.amount) : cny(item.amount, true)),
-    h('button', { class: 'icon-button', type: 'button', 'aria-label': '删除 ' + item.item, onclick: async () => {
-      if (!confirm(`删除「${item.item}」？`)) return;
-      await api('one-offs/delete', { id: item.id });
-      await refresh();
-    } }, '×')))
-    : [h('li', { class: 'empty' }, '给家里、买大件这类不常有的支出放这里，日常花销会把它们剔除。')]));
 
   byId('payslips').replaceChildren(...(d.payslips.length ? d.payslips.map(slip => {
     const diff = slip.net - slip.expected_net;
-    const tag = diff === 0 ? h('span', { class: 'tag good' }, '个税核对一致')
-      : h('span', { class: 'tag warn' }, `比推算${diff > 0 ? '多' : '少'} ${cny(Math.abs(diff), true)}`);
+    const tag = diff === 0 ? h('span', { class: 'tag good' }, '个税没扣错')
+      : h('span', { class: 'tag warn' }, `到手比算的${diff > 0 ? '多' : '少'} ${cny(Math.abs(diff), true)}`);
     return h('li', { class: 'item' },
       h('div', { class: 'item-info' }, h('strong', {}, `${formatMonth(slip.month)} ${SLIP_KINDS[slip.kind]}`),
-        h('small', {}, `${formatDay(slip.paid_on)}发 · 应发 ${cny(slip.gross ?? 0, true)} · 个税 ${slip.tax === null ? '未知' : cny(slip.tax, true)}`), tag),
+        h('small', {}, `${formatDay(slip.paid_on)}发${slip.tax === null ? '' : ` · 个税 ${cny(slip.tax, true)}`}`), tag),
       h('div', { class: 'item-side' }, cny(slip.net, true)),
       h('button', { class: 'icon-button', type: 'button', 'aria-label': '删除这张工资条', onclick: async () => {
         if (!confirm(`删除 ${formatMonth(slip.month)}${SLIP_KINDS[slip.kind]}？`)) return;
@@ -308,19 +290,19 @@ function renderTrend(points) {
   show(points.length - 1);
 }
 
-// 归档
+// 扔进来的记录
 function renderDocs(docs) {
   const list = byId('docs');
+  byId('docs-panel').hidden = !docs.length && !state.features.ai;
   if (!docs.length) {
-    list.replaceChildren(h('li', { class: 'empty' }, '还没有资料。点下面的「扔进来」试试：截一张工资条或账单，或者说一句余额。'));
+    list.replaceChildren(h('li', { class: 'empty' }, '还没有记录。点下面的「扔进来」试试：截一张工资条或账单，或者说一句余额。'));
     return;
   }
   list.replaceChildren(...docs.map(doc => {
     const [statusText, tone] = STATUS[doc.status];
     const when = new Date(doc.created);
     const time = `${when.getMonth() + 1}月${when.getDate()}日 ${String(when.getHours()).padStart(2, '0')}:${String(when.getMinutes()).padStart(2, '0')}`;
-    const preview = doc.thumb ? h('img', { src: '/api/files/' + doc.thumb, alt: '', loading: 'lazy' })
-      : h('span', { class: 'doc-icon', 'aria-hidden': 'true' }, DOC_ICONS[doc.kind] ?? DOC_ICONS.other);
+    const preview = h('span', { class: 'doc-icon', 'aria-hidden': 'true' }, DOC_ICONS[doc.kind] ?? DOC_ICONS.other);
     return h('li', {}, h('button', { class: 'doc', type: 'button', onclick: () => openDoc(doc.id) }, preview,
       h('span', { class: 'doc-text' }, h('strong', {}, doc.summary || doc.input || '图片资料'),
         h('small', {}, time, h('span', { class: 'tag ' + tone }, statusText)))));
@@ -343,18 +325,18 @@ async function openDoc(id) {
     doc.result?.done?.length ? h('ul', { class: 'items' }, ...doc.result.done.map(line => h('li', { class: 'item' }, '✓ ' + line))) : null,
     doc.result?.error ? h('p', { class: 'help' }, '原因：' + doc.result.error) : null,
     doc.input ? h('p', { class: 'doc-input' }, doc.input) : null,
-    h('div', { class: 'doc-images' }, ...doc.files.map(file => h('img', { src: '/api/files/' + file, alt: '原图' }))),
+    doc.images ? h('p', { class: 'help' }, `附带的 ${doc.images} 张图片识别完已丢弃${doc.status === 'failed' || doc.status === 'dismissed' ? '，要重新识别请再扔一次' : ''}。`) : null,
   );
   const buttons = byId('doc-buttons');
   buttons.replaceChildren(h('button', { class: 'quiet danger', type: 'button', onclick: async () => {
-    if (!confirm('删除这份资料和原图？已经记进账本的数字不会被删除。')) return;
+    if (!confirm('删除这份资料？已经记进账本的数字不会被删除。')) return;
     await api('docs/delete', { id: doc.id });
     byId('doc-dialog').close();
     await refresh();
   } }, '删除'));
-  if (doc.status === 'failed' || doc.status === 'dismissed') {
+  if ((doc.status === 'failed' || doc.status === 'dismissed') && !doc.images) {
     buttons.append(h('button', { class: 'primary', type: 'button', onclick: async () => {
-      await api('docs/retry', { id: doc.id });
+      await api('docs/retry', { id: doc.id, images: [] });
       byId('doc-dialog').close();
       openDropDialog();
       waitFor(doc.id);
@@ -487,10 +469,14 @@ async function submitDrop(event) {
   if (!text && !state.images.length) return showError(form, '说一句，或者放一张图片。');
   const submit = form.querySelector('[type="submit"]');
   await busy(submit, async () => {
-    const images = await Promise.all(state.images.map(async image => ({ mime: 'image/jpeg', data: await toBase64(image.blob) })));
-    const { id } = await api('inbox', { text, images });
+    const { id } = await api('inbox', { text, images: await encodeImages() });
     waitFor(id);
   }).catch(error => showError(form, error.message));
+}
+
+// 服务器不存图片，重新识别时由这里把还留在页面上的图片再传一次。
+function encodeImages() {
+  return Promise.all(state.images.map(async image => ({ mime: 'image/jpeg', data: await toBase64(image.blob) })));
 }
 
 async function waitFor(id) {
@@ -508,13 +494,13 @@ async function waitFor(id) {
     if (doc.status === 'processing') continue;
     const watching = dialog.open && state.waiting === id;
     if (watching) showReview(doc);
-    else if (doc.status === 'pending') toast('资料识别好了，在首页或归档里确认');
+    else if (doc.status === 'pending') toast('资料识别好了，回首页点黄条确认');
     refresh().catch(() => {});
     return;
   }
   if (dialog.open && state.waiting === id) {
     dialog.close();
-    toast('识别时间有点长，结果出来后会在归档里');
+    toast('识别时间有点长，好了首页会提示你确认');
   }
 }
 
@@ -523,17 +509,19 @@ function showReview(doc) {
   const review = byId('drop-review');
   showError(review, '');
   const failed = doc.status === 'failed';
-  state.review = { id: doc.id, failed, actions: structuredClone(doc.result.actions ?? []) };
+  // 识别失败时图片若已不在页面上（比如中途刷新过），只能回到输入页重新放图。
+  const retry = failed && (state.images.length === doc.images ? 'retry' : 'compose');
+  state.review = { id: doc.id, retry, actions: structuredClone(doc.result.actions ?? []) };
   byId('review-summary').textContent = failed ? '没识别出来' : doc.summary || '整理好了';
   const container = byId('review-actions');
   if (failed) {
     container.replaceChildren(h('p', { class: 'help' }, doc.result.error ? '原因：' + doc.result.error : '可以重试，或者换一张更清晰的图片。'));
   } else if (!state.review.actions.some(action => action.type !== 'archive')) {
-    container.replaceChildren(h('p', { class: 'help' }, '这份资料不改账本，会存进归档，复制给 AI 时可以参考。'));
+    container.replaceChildren(h('p', { class: 'help' }, '这份资料不改账本，摘要会存进记录里，图片不保存。'));
   } else {
     container.replaceChildren(...state.review.actions.filter(action => action.type !== 'archive').map(actionCard));
   }
-  byId('review-confirm').textContent = failed ? '重新识别' : '确认';
+  byId('review-confirm').textContent = retry === 'retry' ? '重新识别' : retry === 'compose' ? '重新放图片' : '确认';
   setDropStage('review');
 }
 
@@ -547,7 +535,7 @@ function field(labelText, action, key, { type = 'text', inputmode = 'decimal', o
 }
 
 function actionCard(action) {
-  const titles = { balances: '更新余额', payslip: '工资条', card_bill: '信用卡账单', one_off: '一次性支出', todo: '待办' };
+  const titles = { balances: '更新余额', payslip: '工资条', card_bill: '信用卡账单' };
   const card = h('section', { class: 'action-card' });
   const include = h('input', { type: 'checkbox', checked: true, onchange: event => {
     action._skip = !event.target.checked;
@@ -585,34 +573,23 @@ function actionCard(action) {
     if (!cards.length) options[''] = '新建「信用卡」账户';
     action.card ??= cards[0]?.id ?? '';
     card.append(field('哪张卡', action, 'card', { options }));
-    if (action.duplicates) card.append(h('p', { class: 'help' }, `其中 ${action.duplicates} 笔之前归档过，会自动跳过。`));
+    if (action.duplicates) card.append(h('p', { class: 'help' }, `其中 ${action.duplicates} 笔之前记过，会自动跳过。`));
     const list = h('div');
     const draw = () => {
       const total = action.items.reduce((sum, item) => sum + Number(item.amount || 0), 0);
-      list.replaceChildren(h('p', { class: 'help' }, `${action.items.length} 笔，合计 ${exact.format(total)}。点「一次性」的会从日常花销里剔除。`),
+      list.replaceChildren(h('p', { class: 'help' }, `${action.items.length} 笔，合计 ${exact.format(total)}。`),
         ...action.items.map((item, index) => {
-          const flag = h('button', { class: 'chip', type: 'button', 'aria-pressed': String(item.one_off), onclick: () => {
-            item.one_off = !item.one_off;
-            flag.setAttribute('aria-pressed', String(item.one_off));
-          } }, '一次性');
           return h('div', { class: 'bill-row' },
             h('div', {}, item.merchant, h('small', { class: 'help' }, ' ' + formatDay(item.day) + (item.currency === 'AUD' ? ' · 澳币' : ''))),
             h('input', { type: 'text', inputMode: 'decimal', value: item.amount, 'aria-label': item.merchant + ' 金额', oninput: event => { item.amount = event.target.value.trim(); } }),
             h('div', { class: 'bill-controls' },
               h('select', { 'aria-label': '分类', onchange: event => { item.category = event.target.value; } },
                 ...CATEGORIES.map(value => h('option', { value, selected: value === item.category }, value))),
-              flag,
               h('button', { class: 'icon-button', type: 'button', 'aria-label': '去掉这笔', onclick: () => { action.items.splice(index, 1); draw(); } }, '×')));
         }));
     };
     draw();
     card.append(list);
-  } else if (action.type === 'one_off') {
-    card.append(field('是什么', action, 'item'), h('div', { class: 'field-grid' },
-      field('金额', action, 'amount'), field('日期', action, 'day', { type: 'date' })));
-  } else if (action.type === 'todo') {
-    if (action.action === 'done') card.append(h('p', {}, '标记完成：' + action.title));
-    else card.append(field('内容', action, 'title'), field('日期（可选）', action, 'due', { type: 'date' }));
   }
   return card;
 }
@@ -622,9 +599,13 @@ async function confirmReview() {
   const button = byId('review-confirm');
   showError(review, '');
   await busy(button, async () => {
-    if (state.review.failed) {
-      await api('docs/retry', { id: state.review.id });
+    if (state.review.retry === 'retry') {
+      await api('docs/retry', { id: state.review.id, images: await encodeImages() });
       waitFor(state.review.id);
+      return;
+    }
+    if (state.review.retry === 'compose') {
+      setDropStage('compose');
       return;
     }
     const actions = state.review.actions.filter(action => !action._skip).map(action => {
@@ -635,7 +616,7 @@ async function confirmReview() {
     });
     const { done } = await api('docs/confirm', { id: state.review.id, actions });
     byId('drop-dialog').close();
-    toast(done.length ? done.join('；') : '已归档');
+    toast(done.length ? done.join('；') : '已存进记录');
     await refresh();
   }).catch(error => showError(review, error.message));
 }
@@ -666,26 +647,22 @@ async function saveSnapshot(event) {
   const form = byId('snapshot-form');
   const items = [...form.querySelectorAll('input[name^="acct-"]')].map(input => ({ account: input.name.slice(5), amount: input.value.trim() || '0' }));
   await busy(form.querySelector('[type="submit"]'), async () => {
-    await api('snapshots', { day: form.elements.day.value, items });
+    const day = form.elements.day.value;
+    await api('snapshots', { day, items });
     byId('snapshot-dialog').close();
-    toast('余额记好了');
     await refresh();
+    const period = state.dashboard.last_period;
+    toast(period?.to === day ? `记好了。${formatDay(period.from)}以来花了 ${cny(period.spend)}` : '余额记好了');
   }).catch(error => showError(form, error.message));
 }
 
 // 更多
 function renderMore() {
-  const { todos, accounts, notes, settings } = state.more;
-  const open = todos.filter(todo => !todo.done);
-  byId('todo-list').replaceChildren(...(open.length ? open.map(todo => todoRow(todo, true)) : [h('li', { class: 'empty' }, '没有待办。')]));
+  const { accounts, settings } = state.more;
   byId('account-list').replaceChildren(...(accounts.length ? accounts.map(account => h('li', { class: 'item clickable', onclick: () => openAccount(account) },
     h('div', { class: 'item-info' }, h('strong', {}, account.name, h('span', { class: 'tag' }, KIND_NAMES[account.kind]), account.archived ? h('span', { class: 'tag' }, '已隐藏') : null)),
     h('div', { class: 'item-side' }, account.kind === 'card' && account.balance < 0 ? '欠 ' : '', account.currency === 'AUD' ? aud(Math.abs(account.balance)) : cny(account.kind === 'card' ? Math.abs(account.balance) : account.balance, true))))
     : [h('li', { class: 'empty' }, '还没有账户。')]));
-  byId('note-list').replaceChildren(...(notes.length ? notes.map(note => h('li', { class: 'item clickable', onclick: () => openNote(note) },
-    h('div', { class: 'item-info' }, h('strong', {}, note.title, h('span', { class: 'tag' }, LABEL_NAMES[note.label])),
-      h('small', {}, note.body.split('\n')[0].slice(0, 60)))))
-    : [h('li', { class: 'empty' }, '还没有笔记。')]));
   const form = byId('settings-form');
   form.elements.ef_target.value = plain(settings.ef_target);
   form.elements.aud_rate.value = settings.aud_rate;
@@ -708,25 +685,20 @@ function openAccount(account = null) {
   byId('account-dialog').showModal();
 }
 
-function openNote(note = null) {
-  const form = byId('note-form');
-  form.reset();
-  showError(form, '');
-  form.dataset.id = note?.id ?? '';
-  byId('note-delete').hidden = !note;
-  form.elements.label.value = 'self_reported';
-  if (note) {
-    form.elements.title.value = note.title;
-    form.elements.label.value = note.label;
-    form.elements.body.value = note.body;
+// 一点就复制；浏览器不让直接写剪贴板时，才弹出原文让人手动复制。
+async function quickCopyContext() {
+  const text = api('context').then(result => result.text);
+  try {
+    if (window.ClipboardItem && navigator.clipboard?.write) {
+      await navigator.clipboard.write([new ClipboardItem({ 'text/plain': text.then(value => new Blob([value], { type: 'text/plain' })) })]);
+    } else {
+      await navigator.clipboard.writeText(await text);
+    }
+    toast('已复制，粘贴到豆包或 Gemini 就能接着聊');
+  } catch {
+    byId('context-text').textContent = await text;
+    byId('context-dialog').showModal();
   }
-  byId('note-dialog').showModal();
-}
-
-async function openContext() {
-  const { text } = await api('context');
-  byId('context-text').textContent = text;
-  byId('context-dialog').showModal();
 }
 
 async function copyContext() {
@@ -754,6 +726,7 @@ async function start() {
   byId('workspace').hidden = false;
   byId('dock').hidden = false;
   byId('logout').hidden = !state.features.login;
+  byId('open-drop').hidden = !state.features.ai;
   await refresh();
 }
 
@@ -787,43 +760,22 @@ function bind() {
   byId('review-dismiss').addEventListener('click', dismissReview);
   byId('nudge').addEventListener('click', openSnapshot);
   byId('open-snapshot').addEventListener('click', () => openSnapshot().catch(error => toast(error.message)));
-  byId('pending-banner').addEventListener('click', () => navigate('archive'));
+  byId('pending-banner').addEventListener('click', async () => {
+    const { docs } = await api('docs');
+    const doc = docs.find(item => item.status === 'pending');
+    if (doc) await openDoc(doc.id);
+  });
   byId('snapshot-form').addEventListener('submit', saveSnapshot);
   byId('snapshot-add-account').addEventListener('click', () => {
     byId('snapshot-dialog').close();
     openAccount();
     byId('account-form').dataset.reopen = 'snapshot';
   });
-  byId('copy-context').addEventListener('click', () => openContext().catch(error => toast(error.message)));
+  byId('copy-context').addEventListener('click', () => quickCopyContext().catch(error => toast(error.message)));
   byId('context-copy').addEventListener('click', copyContext);
   byId('card-month').addEventListener('change', event => {
     state.cardMonth = event.target.value;
     renderDetails();
-  });
-  byId('add-oneoff').addEventListener('click', () => {
-    const form = byId('oneoff-form');
-    form.reset();
-    showError(form, '');
-    form.elements.day.value = state.dashboard.today;
-    byId('oneoff-dialog').showModal();
-  });
-  byId('oneoff-form').addEventListener('submit', async event => {
-    event.preventDefault();
-    const form = event.target;
-    await busy(form.querySelector('[type="submit"]'), async () => {
-      await api('one-offs', { item: form.elements.item.value, amount: form.elements.amount.value.trim(), currency: form.elements.currency.value, day: form.elements.day.value });
-      byId('oneoff-dialog').close();
-      await refresh();
-    }).catch(error => showError(form, error.message));
-  });
-  byId('todo-form').addEventListener('submit', async event => {
-    event.preventDefault();
-    const form = event.target;
-    await busy(form.querySelector('[type="submit"]'), async () => {
-      await api('todos', { title: form.elements.title.value, due: form.elements.due.value || null, repeat: form.elements.repeat.value });
-      form.reset();
-      await refresh();
-    }).catch(error => toast(error.message));
   });
   byId('add-account').addEventListener('click', () => openAccount());
   byId('account-form').addEventListener('submit', async event => {
@@ -840,23 +792,6 @@ function bind() {
       }
       await refresh();
     }).catch(error => showError(form, error.message));
-  });
-  byId('add-note').addEventListener('click', () => openNote());
-  byId('note-form').addEventListener('submit', async event => {
-    event.preventDefault();
-    const form = event.target;
-    await busy(form.querySelector('[type="submit"]'), async () => {
-      await api('notes', { id: form.dataset.id || undefined, title: form.elements.title.value, label: form.elements.label.value, body: form.elements.body.value });
-      byId('note-dialog').close();
-      await refresh();
-    }).catch(error => showError(form, error.message));
-  });
-  byId('note-delete').addEventListener('click', async () => {
-    const form = byId('note-form');
-    if (!confirm('删除这条笔记？')) return;
-    await api('notes/delete', { id: form.dataset.id });
-    byId('note-dialog').close();
-    await refresh();
   });
   byId('settings-form').addEventListener('submit', async event => {
     event.preventDefault();

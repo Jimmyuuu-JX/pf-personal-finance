@@ -2,7 +2,7 @@
 // 规范化后的金额一律是 "1234.50" 这样的字符串，方便前端编辑后原样传回。
 import { CATEGORIES, InputError, KINDS, PAYSLIP_KINDS, check, day, money, month, text, yuan } from './store.mjs';
 
-const TYPES = ['balances', 'payslip', 'card_bill', 'one_off', 'todo', 'archive'];
+const TYPES = ['balances', 'payslip', 'card_bill', 'archive'];
 const SLIP_FIELDS = ['gross', 'base', 'performance', 'incentive', 'overtime', 'social', 'special_cum', 'tax', 'net'];
 const blank = value => value === null || value === undefined || value === '';
 const amountText = (value, signed = false) => yuan(money(value, { signed }));
@@ -68,26 +68,11 @@ function normalizeOne(action, store, now, strict) {
       const items = keep(action.items.slice(0, 300), item => ({
         day: day(item.day), merchant: text(String(item.merchant ?? ''), 40) || '未写明',
         amount: amountText(item.amount, true), currency: currency(item.currency),
-        category: CATEGORIES.includes(item.category) ? item.category : '其他', one_off: item.one_off === true,
+        category: CATEGORIES.includes(item.category) ? item.category : '其他',
       })).filter(item => item.amount !== '0.00');
       check(items.length, '没有可用的账单明细');
       const duplicates = card ? store.cardDuplicates(card, items.map(item => ({ ...item, amount: money(item.amount, { signed: true }) }))) : 0;
       return { type: 'card_bill', card, items, duplicates };
-    }
-    case 'one_off': {
-      const item = text(String(action.item ?? ''), 40);
-      check(item, '一次性支出缺少说明');
-      return { type: 'one_off', day: optionalDay(action.day, now), item, amount: amountText(action.amount), currency: currency(action.currency) };
-    }
-    case 'todo': {
-      if (action.action === 'done') {
-        const todo = store.todos().find(item => item.id === action.todo && !item.done);
-        check(todo, '找不到这条待办');
-        return { type: 'todo', action: 'done', todo: todo.id, title: todo.title };
-      }
-      const title = text(String(action.title ?? ''), 60);
-      check(title, '待办缺少内容');
-      return { type: 'todo', action: 'add', title, due: blank(action.due) ? null : day(action.due) };
     }
     default:
       return { type: 'archive' };
@@ -127,21 +112,14 @@ export function apply(actions, store, docId) {
       } else if (action.type === 'payslip') {
         const cents = Object.fromEntries(SLIP_FIELDS.map(field => [field, action[field] === null ? null : money(action[field])]));
         store.savePayslip({ ...cents, kind: action.kind, month: action.month, paid_on: action.paid_on, months: action.months }, docId);
-        done.push(`归档了 ${action.month} ${PAYSLIP_KINDS[action.kind]}`);
+        done.push(`记下了 ${action.month} ${PAYSLIP_KINDS[action.kind]}`);
       } else if (action.type === 'card_bill') {
         const card = action.card
           ?? store.accounts().find(account => account.kind === 'card' && !account.archived)?.id
           ?? store.createAccount({ name: '信用卡', currency: 'CNY', kind: 'card' });
         const items = action.items.map(item => ({ ...item, amount: money(item.amount, { signed: true }) }));
         const { added, skipped } = store.addCardItems(card, items, docId);
-        done.push(`归档了 ${added} 笔账单${skipped ? `，跳过重复 ${skipped} 笔` : ''}`);
-      } else if (action.type === 'one_off') {
-        store.addOneOff({ day: action.day, item: action.item, amount: money(action.amount), currency: action.currency }, docId);
-        done.push(`记下一次性支出 ${action.item}`);
-      } else if (action.type === 'todo') {
-        if (action.action === 'done') store.updateTodo({ id: action.todo, done: true });
-        else store.addTodo({ title: action.title, due: action.due });
-        done.push(action.action === 'done' ? `完成待办 ${action.title}` : `新增待办 ${action.title}`);
+        done.push(`记下了 ${added} 笔账单${skipped ? `，跳过重复 ${skipped} 笔` : ''}`);
       }
     }
     return done;

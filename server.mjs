@@ -74,7 +74,7 @@ function accountsView() {
 }
 
 function moreView() {
-  return { accounts: accountsView(), todos: store.todos(), notes: store.notes(), settings: store.settings() };
+  return { accounts: accountsView(), settings: store.settings() };
 }
 
 function docView(id) {
@@ -83,14 +83,13 @@ function docView(id) {
   return doc;
 }
 
-async function recognize(id) {
+// 图片只在这次识别的内存里，识别完即丢弃，不写进账本。
+async function recognize(id, images) {
   const doc = store.getDoc(id);
-  const images = doc.files.map(fileId => store.file(fileId)).map(file => ({ mime: file.mime, data: Buffer.from(file.data) }));
   const context = {
     today: now(),
     accounts: accountsView().filter(account => !account.archived)
       .map(({ id: accountId, name, currency, kind, balance }) => ({ id: accountId, name, currency, kind, balance: yuan(balance) })),
-    todos: store.todos().filter(todo => !todo.done).map(({ id: todoId, title, due }) => ({ id: todoId, title, due })),
   };
   try {
     const raw = await ai.extract({ text: doc.input, images, context });
@@ -99,35 +98,53 @@ async function recognize(id) {
     store.updateDoc(id, { kind: docKind(actions), status: 'pending', summary: summary || '已整理', result: { actions } });
   } catch (error) {
     console.error('recognize failed:', error.message);
-    store.updateDoc(id, { kind: 'other', status: 'failed', summary: '识别失败，可以重试或手动记录', result: { error: error.message.slice(0, 300) } });
+    store.updateDoc(id, { kind: 'other', status: 'failed', summary: '识别失败', result: { error: error.message.slice(0, 300) } });
   } finally {
     running -= 1;
   }
 }
 
-function startRecognition(id) {
-  check(running < 2, '正在识别其他资料，请稍等几秒再试');
+function startRecognition(id, images) {
   running += 1;
-  recognize(id);
+  recognize(id, images);
 }
 
-async function inbox(request) {
-  check(ai, 'AI 识别还没配置，可以先用「记余额」');
-  const data = await readJson(request, 40 * 1024 * 1024);
-  const input = text(String(data.text ?? ''), 4000, '文字太长了');
+function readImages(data) {
   const images = Array.isArray(data.images) ? data.images : [];
   check(images.length <= 10, '一次最多 10 张图片');
-  const files = images.map(image => {
+  return images.map(image => {
     check(Object.hasOwn(signatures, image?.mime) && typeof image.data === 'string', '只支持 PNG、JPEG 或 WebP 图片');
     const bytes = Buffer.from(image.data, 'base64');
     check(bytes.length > 0 && bytes.length <= 6 * 1024 * 1024, '单张图片不能超过 6 MB');
     check(bytes.subarray(0, 4).toString('hex').startsWith(signatures[image.mime]), '图片文件无效');
     return { mime: image.mime, data: bytes };
   });
-  check(input || files.length, '说一句或放一张图片');
-  const id = store.createDoc(input, files);
-  startRecognition(id);
+}
+
+async function inbox(request) {
+  check(ai, 'AI 识别还没配置，可以先用「记余额」');
+  const data = await readJson(request, 40 * 1024 * 1024);
+  const input = text(String(data.text ?? ''), 4000, '文字太长了');
+  const images = readImages(data);
+  check(input || images.length, '说一句或放一张图片');
+  check(running < 2, '正在识别其他资料，请稍等几秒再试');
+  const id = store.createDoc(input, images.length);
+  startRecognition(id, images);
   return { id };
+}
+
+// 重新识别：文字在账本里，图片没存，要由页面把原图再传一次。
+async function retry(request) {
+  check(ai, 'AI 识别还没配置');
+  const data = await readJson(request, 40 * 1024 * 1024);
+  const doc = docView(data.id);
+  check(doc.status === 'failed' || doc.status === 'dismissed', '这份资料不需要重试');
+  const images = readImages(data);
+  check(images.length === doc.images, '图片识别完没有保存，请重新扔一次');
+  check(running < 2, '正在识别其他资料，请稍等几秒再试');
+  store.updateDoc(doc.id, { kind: 'other', status: 'processing', summary: '', result: {} });
+  startRecognition(doc.id, images);
+  return { ok: true };
 }
 
 function snapshotFromForm(data) {
@@ -154,14 +171,7 @@ const postRoutes = {
   '/api/snapshots/delete': data => store.deleteSnapshot(data.id),
   '/api/accounts': data => store.createAccount(data),
   '/api/accounts/update': data => store.updateAccount(data),
-  '/api/todos': data => store.addTodo(data),
-  '/api/todos/update': data => store.updateTodo(data),
-  '/api/todos/delete': data => store.deleteTodo(data.id),
-  '/api/notes': data => store.saveNote(data),
-  '/api/notes/delete': data => store.deleteNote(data.id),
   '/api/settings': data => store.saveSettings(data),
-  '/api/one-offs': data => store.addOneOff({ day: data.day, item: data.item, amount: money(data.amount), currency: data.currency }),
-  '/api/one-offs/delete': data => store.deleteOneOff(data.id),
   '/api/payslips/delete': data => store.deletePayslip(data.id),
   '/api/docs/confirm': data => {
     const doc = docView(data.id);
@@ -175,13 +185,6 @@ const postRoutes = {
     const doc = docView(data.id);
     check(doc.status === 'pending' || doc.status === 'failed', '这份资料已经处理过');
     store.updateDoc(doc.id, { kind: doc.kind, status: 'dismissed', summary: doc.summary, result: doc.result });
-  },
-  '/api/docs/retry': data => {
-    const doc = docView(data.id);
-    check(ai, 'AI 识别还没配置');
-    check(doc.status === 'failed' || doc.status === 'dismissed', '这份资料不需要重试');
-    store.updateDoc(doc.id, { kind: 'other', status: 'processing', summary: '', result: {} });
-    startRecognition(doc.id);
   },
   '/api/docs/delete': data => store.deleteDoc(docView(data.id).id),
 };
@@ -231,12 +234,6 @@ createServer({ requestTimeout: 120_000 }, async (request, response) => {
       if (Object.hasOwn(getRoutes, path)) return send(response, 200, getRoutes[path]());
       const docMatch = path.match(/^\/api\/docs\/([0-9a-f-]{36})$/);
       if (docMatch) return send(response, 200, docView(docMatch[1]));
-      const fileMatch = path.match(/^\/api\/files\/([0-9a-f-]{36})$/);
-      const file = fileMatch && store.file(fileMatch[1]);
-      if (file) {
-        response.writeHead(200, { 'Content-Type': file.mime, 'Cache-Control': 'private, max-age=86400' });
-        return response.end(Buffer.from(file.data));
-      }
     }
     if (request.method === 'POST') {
       if (path === '/api/logout' && auth) {
@@ -244,6 +241,7 @@ createServer({ requestTimeout: 120_000 }, async (request, response) => {
         return send(response, 200, { ok: true });
       }
       if (path === '/api/inbox') return send(response, 200, await inbox(request));
+      if (path === '/api/docs/retry') return send(response, 200, await retry(request));
       if (Object.hasOwn(postRoutes, path)) {
         const result = postRoutes[path](await readJson(request));
         return send(response, 200, result && typeof result === 'object' ? result : { ok: true });

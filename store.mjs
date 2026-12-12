@@ -2,11 +2,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { withhold } from './tax.mjs';
 
-export const KINDS = { cash: '现金', invest: '投资', card: '信用卡', receivable: '应收' };
-export const LABELS = { verified: '已验证', self_reported: '本人陈述', pending: '待确认', research: '研究快照', principle: '既定原则' };
+export const KINDS = { cash: '现金', invest: '投资', card: '信用卡', receivable: '待收回' };
 export const CATEGORIES = ['餐饮', '购物', '交通', '住房', '订阅', '医疗', '娱乐', '人情', '其他'];
 export const PAYSLIP_KINDS = { salary: '工资', overtime: '加班费', bonus: '奖金' };
-export const REPEATS = { '': '不重复', monthly: '每月', quarterly: '每季度', yearly: '每年' };
 const MONEY_FIELDS = ['gross', 'base', 'performance', 'incentive', 'overtime', 'social', 'special_cum', 'tax', 'net'];
 
 export class InputError extends Error {}
@@ -50,14 +48,6 @@ export function today(zone = 'Asia/Shanghai') {
 
 const daysBetween = (from, to) => Math.round((Date.parse(to) - Date.parse(from)) / 86_400_000);
 
-function addMonths(value, count) {
-  const [y, m, d] = value.split('-').map(Number);
-  const target = new Date(Date.UTC(y, m - 1 + count, 1));
-  const last = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
-  target.setUTCDate(Math.min(d, last));
-  return target.toISOString().slice(0, 10);
-}
-
 export function openStore(path) {
   const db = new DatabaseSync(path);
   db.exec(`
@@ -87,41 +77,24 @@ export function openStore(path) {
       months INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'verified', note TEXT NOT NULL DEFAULT '',
       doc_id TEXT, UNIQUE(kind, month, paid_on)
     ) STRICT;
-    CREATE TABLE IF NOT EXISTS one_offs (
-      id TEXT PRIMARY KEY, day TEXT NOT NULL, item TEXT NOT NULL,
-      amount INTEGER NOT NULL CHECK(amount > 0), currency TEXT NOT NULL CHECK(currency IN ('CNY', 'AUD')),
-      doc_id TEXT
-    ) STRICT;
     CREATE TABLE IF NOT EXISTS card_items (
       id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id),
       day TEXT NOT NULL, merchant TEXT NOT NULL, amount INTEGER NOT NULL,
       currency TEXT NOT NULL CHECK(currency IN ('CNY', 'AUD')), category TEXT NOT NULL,
-      one_off INTEGER NOT NULL DEFAULT 0, doc_id TEXT, fingerprint TEXT NOT NULL UNIQUE
+      doc_id TEXT, fingerprint TEXT NOT NULL UNIQUE
     ) STRICT;
+    -- 扔进来的图片只在识别时留在内存里，不落盘；images 只记张数。
     CREATE TABLE IF NOT EXISTS docs (
       id TEXT PRIMARY KEY, created TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'other',
       status TEXT NOT NULL CHECK(status IN ('processing', 'pending', 'done', 'dismissed', 'failed')),
-      input TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '{}'
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS files (
-      id TEXT PRIMARY KEY, doc_id TEXT NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
-      mime TEXT NOT NULL, data BLOB NOT NULL
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS todos (
-      id TEXT PRIMARY KEY, title TEXT NOT NULL, due TEXT,
-      repeat TEXT NOT NULL DEFAULT '' CHECK(repeat IN ('', 'monthly', 'quarterly', 'yearly')),
-      priority INTEGER NOT NULL DEFAULT 0, done TEXT
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS notes (
-      id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
-      label TEXT NOT NULL CHECK(label IN ('verified', 'self_reported', 'pending', 'research', 'principle')),
-      position INTEGER NOT NULL DEFAULT 0
+      input TEXT NOT NULL DEFAULT '', images INTEGER NOT NULL DEFAULT 0,
+      summary TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '{}'
     ) STRICT;
     CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
     CREATE INDEX IF NOT EXISTS payslips_paid ON payslips(paid_on);
     CREATE INDEX IF NOT EXISTS card_items_day ON card_items(day);
     CREATE INDEX IF NOT EXISTS docs_created ON docs(created DESC);
-    UPDATE docs SET status = 'failed', summary = '识别中断，请重试' WHERE status = 'processing';
+    UPDATE docs SET status = 'failed', summary = '识别中断' WHERE status = 'processing';
   `);
   const defaults = { ef_target: '4500000', aud_rate: '4.6', special_monthly: '0' };
   const putDefault = db.prepare('INSERT OR IGNORE INTO settings VALUES (?, ?)');
@@ -155,31 +128,15 @@ export function openStore(path) {
       social = excluded.social, special_cum = excluded.special_cum, tax = excluded.tax, net = excluded.net,
       months = excluded.months, status = excluded.status, note = excluded.note, doc_id = excluded.doc_id`),
     deletePayslip: q('DELETE FROM payslips WHERE id = ?'),
-    oneOffs: q('SELECT * FROM one_offs ORDER BY day DESC, rowid DESC'),
-    insertOneOff: q('INSERT INTO one_offs VALUES (?, ?, ?, ?, ?, ?)'),
-    deleteOneOff: q('DELETE FROM one_offs WHERE id = ?'),
     fingerprint: q('SELECT 1 FROM card_items WHERE fingerprint = ?'),
-    insertCardItem: q(`INSERT INTO card_items (id, account_id, day, merchant, amount, currency, category, one_off, doc_id, fingerprint)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+    insertCardItem: q(`INSERT INTO card_items (id, account_id, day, merchant, amount, currency, category, doc_id, fingerprint)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
     cardMonths: q("SELECT substr(day, 1, 7) AS month, category, currency, SUM(amount) AS amount, COUNT(*) AS count FROM card_items GROUP BY month, category, currency ORDER BY month DESC"),
-    docs: q('SELECT id, created, kind, status, input, summary FROM docs ORDER BY created DESC LIMIT ?'),
+    docs: q('SELECT id, created, kind, status, input, images, summary FROM docs ORDER BY created DESC LIMIT ?'),
     doc: q('SELECT * FROM docs WHERE id = ?'),
-    insertDoc: q('INSERT INTO docs (id, created, kind, status, input) VALUES (?, ?, ?, ?, ?)'),
+    insertDoc: q('INSERT INTO docs (id, created, kind, status, input, images) VALUES (?, ?, ?, ?, ?, ?)'),
     updateDoc: q('UPDATE docs SET kind = ?, status = ?, summary = ?, result = ? WHERE id = ?'),
     deleteDoc: q('DELETE FROM docs WHERE id = ?'),
-    insertFile: q('INSERT INTO files VALUES (?, ?, ?, ?)'),
-    fileIds: q('SELECT id, mime FROM files WHERE doc_id = ? ORDER BY rowid'),
-    file: q('SELECT * FROM files WHERE id = ?'),
-    firstFiles: q('SELECT doc_id, MIN(id) AS id FROM files GROUP BY doc_id'),
-    todos: q('SELECT * FROM todos ORDER BY done IS NOT NULL, priority DESC, due IS NULL, due, rowid'),
-    todo: q('SELECT * FROM todos WHERE id = ?'),
-    insertTodo: q('INSERT INTO todos (id, title, due, repeat, priority) VALUES (?, ?, ?, ?, ?)'),
-    updateTodo: q('UPDATE todos SET title = ?, due = ?, repeat = ?, priority = ?, done = ? WHERE id = ?'),
-    deleteTodo: q('DELETE FROM todos WHERE id = ?'),
-    notes: q('SELECT * FROM notes ORDER BY position, rowid'),
-    upsertNote: q(`INSERT INTO notes (id, title, body, label, position) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET title = excluded.title, body = excluded.body, label = excluded.label`),
-    deleteNote: q('DELETE FROM notes WHERE id = ?'),
     settings: q('SELECT * FROM settings'),
     putSetting: q('INSERT OR REPLACE INTO settings VALUES (?, ?)'),
   };
@@ -276,20 +233,27 @@ export function openStore(path) {
     const byId = new Map(accounts().map(account => [account.id, account]));
     return sql.snapshots.all().map(snapshot => {
       const balances = Object.fromEntries((items.get(snapshot.id) ?? []).map(row => [row.account_id, row.amount]));
-      let net = 0;
+      // 净资产 = 人民币现金（扣信用卡，即应急金口径）+ 投资 + 待收回 + 澳币折人民币
       let emergency = 0;
+      let invest = 0;
+      let receivable = 0;
       let aud = 0;
+      let audCny = 0;
       for (const [id, amount] of Object.entries(balances)) {
         const account = byId.get(id);
         if (account.currency === 'AUD') {
           aud += amount;
-          net += Math.round(amount * rate);
+          audCny += Math.round(amount * rate);
+        } else if (account.kind === 'invest') {
+          invest += amount;
+        } else if (account.kind === 'receivable') {
+          receivable += amount;
         } else {
-          net += amount;
-          if (account.kind === 'cash' || account.kind === 'card') emergency += amount;
+          emergency += amount;
         }
       }
-      return { ...snapshot, balances, net, emergency, aud };
+      const net = emergency + invest + receivable + audCny;
+      return { ...snapshot, balances, net, emergency, invest, receivable, aud, aud_cny: audCny };
     });
   }
 
@@ -350,86 +314,41 @@ export function openStore(path) {
     });
   }
 
-  // 一次性支出与信用卡账单
-  function addOneOff({ day: when, item, amount, currency = 'CNY' }, docId = null) {
-    const name = text(item, 40);
-    check(name, '请写明是什么');
-    check(amount > 0, '金额须大于零');
-    check(['CNY', 'AUD'].includes(currency), '币种无效');
-    sql.insertOneOff.run(randomUUID(), day(when), name, amount, currency, docId);
+  // 信用卡账单
+  // 同一份账单里同一天、同商户、同金额的几笔是真的几笔，按出现次序区分；同一份账单再导一次仍能整份认出。
+  function cardFingerprints(accountId, items) {
+    const seen = new Map();
+    return items.map(item => {
+      const key = [accountId, item.day, item.amount, item.merchant];
+      const nth = seen.get(key.join('|')) ?? 0;
+      seen.set(key.join('|'), nth + 1);
+      return createHash('sha256').update((nth ? [...key, nth] : key).join('|')).digest('hex');
+    });
   }
 
-  const cardFingerprint = (accountId, item) =>
-    createHash('sha256').update([accountId, item.day, item.amount, item.merchant].join('|')).digest('hex');
-
   function cardDuplicates(accountId, items) {
-    return items.filter(item => sql.fingerprint.get(cardFingerprint(accountId, item))).length;
+    return cardFingerprints(accountId, items).filter(fingerprint => sql.fingerprint.get(fingerprint)).length;
   }
 
   function addCardItems(accountId, items, docId = null) {
     const account = sql.account.get(accountId);
     check(account?.kind === 'card', '请选择信用卡账户');
+    const fingerprints = cardFingerprints(accountId, items);
     let added = 0;
-    for (const item of items) {
-      const fingerprint = cardFingerprint(accountId, item);
+    for (const [index, item] of items.entries()) {
+      const fingerprint = fingerprints[index];
       if (sql.fingerprint.get(fingerprint)) continue;
       sql.insertCardItem.run(randomUUID(), accountId, item.day, item.merchant, item.amount, item.currency,
-        item.category, item.one_off ? 1 : 0, docId, fingerprint);
-      if (item.one_off && item.amount > 0) addOneOff({ day: item.day, item: item.merchant, amount: item.amount, currency: item.currency }, docId);
+        item.category, docId, fingerprint);
       added += 1;
     }
     return { added, skipped: items.length - added };
   }
 
-  // 待办
-  function todos() {
-    return sql.todos.all();
-  }
-
-  function addTodo({ title, due = null, repeat = '', priority = 0 }) {
-    const clean = text(title, 60);
-    check(clean, '请写下要做的事');
-    check(Object.hasOwn(REPEATS, repeat), '重复方式无效');
-    check(!repeat || due, '重复的待办需要日期');
-    sql.insertTodo.run(randomUUID(), clean, due ? day(due) : null, repeat, priority ? 1 : 0);
-  }
-
-  function updateTodo(data) {
-    const todo = sql.todo.get(data.id);
-    check(todo, '待办不存在');
-    const title = data.title === undefined ? todo.title : text(data.title, 60);
-    const due = data.due === undefined ? todo.due : data.due ? day(data.due) : null;
-    const repeat = data.repeat ?? todo.repeat;
-    check(Object.hasOwn(REPEATS, repeat) && (!repeat || due), '重复的待办需要日期');
-    const priority = data.priority === undefined ? todo.priority : data.priority ? 1 : 0;
-    if (data.done && repeat) {
-      const step = { monthly: 1, quarterly: 3, yearly: 12 }[repeat];
-      let next = addMonths(due, step);
-      while (next <= today()) next = addMonths(next, step);
-      sql.updateTodo.run(title, next, repeat, priority, null, todo.id);
-      return;
-    }
-    const done = data.done === undefined ? todo.done : data.done ? today() : null;
-    sql.updateTodo.run(title, due, repeat, priority, done, todo.id);
-  }
-
-  // 笔记
-  function saveNote(data) {
-    const title = text(data.title, 40);
-    check(title, '请输入标题');
-    check(Object.hasOwn(LABELS, data.label), '请选择信息状态');
-    const id = data.id && sql.notes.all().some(note => note.id === data.id) ? data.id : randomUUID();
-    sql.upsertNote.run(id, title, text(data.body, 4000), data.label, sql.notes.all().length);
-    return id;
-  }
-
-  // 归档
-  function createDoc(input, files) {
+  // 扔进来的记录
+  function createDoc(input, images) {
     const id = randomUUID();
-    transaction(() => {
-      sql.insertDoc.run(id, new Date().toISOString(), 'other', 'processing', input);
-      for (const file of files) sql.insertFile.run(randomUUID(), id, file.mime, file.data);
-    });
+    sql.insertDoc.run(id, new Date().toISOString(), 'other', 'processing', input, images);
     return id;
   }
 
@@ -440,30 +359,24 @@ export function openStore(path) {
   function getDoc(id) {
     const doc = sql.doc.get(id);
     if (!doc) return null;
-    return { ...doc, result: JSON.parse(doc.result), files: sql.fileIds.all(id).map(file => file.id) };
+    return { ...doc, result: JSON.parse(doc.result) };
   }
 
   function docs(limit = 100) {
-    const thumbs = new Map(sql.firstFiles.all().map(row => [row.doc_id, row.id]));
-    return sql.docs.all(limit).map(doc => ({ ...doc, thumb: thumbs.get(doc.id) ?? null }));
+    return sql.docs.all(limit);
   }
 
   // 分析
   function periods(list = snapshots()) {
     const slips = sql.payslips.all();
-    const offs = sql.oneOffs.all();
-    const { aud_rate: rate } = settings();
-    const cny = item => item.currency === 'AUD' ? Math.round(item.amount * rate) : item.amount;
     const result = [];
     for (let index = 1; index < list.length; index += 1) {
       const from = list[index - 1];
       const to = list[index];
       const within = value => value > from.day && value <= to.day;
       const income = slips.filter(slip => within(slip.paid_on)).reduce((sum, slip) => sum + slip.net, 0);
-      const oneOff = offs.filter(item => within(item.day)).reduce((sum, item) => sum + cny(item), 0);
       const spend = from.net + income - to.net;
-      result.push({ from: from.day, to: to.day, days: daysBetween(from.day, to.day), income, spend,
-        one_off: oneOff, regular: spend - oneOff });
+      result.push({ from: from.day, to: to.day, days: daysBetween(from.day, to.day), income, spend });
     }
     return result;
   }
@@ -479,7 +392,8 @@ export function openStore(path) {
       if (window.reduce((sum, item) => sum + item.days, 0) >= 28) break;
     }
     const windowDays = window.reduce((sum, item) => sum + item.days, 0);
-    const regular = window.reduce((sum, item) => sum + item.regular, 0);
+    const spent = window.reduce((sum, item) => sum + item.spend, 0);
+    const slip = payslips().at(-1);
     const { ef_target: target } = settings();
     let eta = null;
     if (latest) {
@@ -492,23 +406,19 @@ export function openStore(path) {
         }
       }
     }
-    const soon = new Date(Date.parse(now) + 14 * 86_400_000).toISOString().slice(0, 10);
-    const rank = todo => todo.due && todo.due < now ? 0 : todo.priority ? 1 : todo.due && todo.due <= soon ? 2 : 3;
-    const openTodos = todos().filter(todo => !todo.done)
-      .map((todo, index) => ({ todo, index })).sort((a, b) => rank(a.todo) - rank(b.todo) || a.index - b.index)
-      .map(({ todo }) => todo);
     return {
       today: now,
       latest: latest && { day: latest.day, net: latest.net, aud: latest.aud, emergency: latest.emergency,
+        invest: latest.invest, receivable: latest.receivable, aud_cny: latest.aud_cny,
         days_ago: daysBetween(latest.day, now), change: previous ? latest.net - previous.net : null },
       spending: windowDays ? {
-        from: window.at(-1).from, to: window[0].to, days: windowDays,
-        monthly: Math.round(regular / windowDays * 30.4),
-        one_off: window.reduce((sum, item) => sum + item.one_off, 0),
+        from: window.at(-1).from, to: window[0].to, days: windowDays, total: spent,
+        monthly: Math.round(spent / windowDays * 30.4),
       } : null,
+      last_period: spans.at(-1) ?? null,
       emergency: { current: latest?.emergency ?? 0, target, eta },
-      todos: openTodos.slice(0, 3).map(todo => ({ ...todo, overdue: Boolean(todo.due && todo.due < now) })),
-      todo_count: openTodos.length,
+      payslip: slip ? { month: slip.month, kind: slip.kind, paid_on: slip.paid_on, net: slip.net,
+        difference: slip.net - slip.expected_net } : null,
       pending_docs: docs(20).filter(doc => doc.status === 'pending').length,
     };
   }
@@ -519,7 +429,6 @@ export function openStore(path) {
       snapshots: list.map(({ day: when, net, emergency, aud }) => ({ day: when, net, emergency, aud })),
       periods: periods(list).toReversed(),
       payslips: payslips().toReversed(),
-      one_offs: sql.oneOffs.all(),
       card: sql.cardMonths.all(),
     };
   }
@@ -531,7 +440,7 @@ export function openStore(path) {
     const latest = list.at(-1);
     const byId = new Map(accounts().map(account => [account.id, account]));
     const lines = [`# 个人财务上下文包（截至 ${now}）`, '',
-      '> 新开 AI 会话时整份贴入。请基于这些信息做计算、核对新数据、提醒我别违反自己的纪律；除非我明确要求，不要给新的投资研究或配置建议。', ''];
+      '> 新开 AI 会话时整份贴入。请基于这些信息做计算、核对新数据；除非我明确要求，不要给新的投资研究或配置建议。', ''];
     if (latest) {
       lines.push(`## 当前资产（${latest.day} 快照）`, '| 账户 | 类型 | 余额 |', '|---|---|---|');
       for (const [id, amount] of Object.entries(latest.balances)) {
@@ -546,13 +455,9 @@ export function openStore(path) {
     if (spans.length) {
       lines.push('## 花销（按快照倒推：上次净资产 + 期间到手收入 − 本次净资产）');
       for (const span of spans) {
-        lines.push(`- ${span.from} → ${span.to}（${span.days} 天）：花销 ${fmt(span.spend)}，其中一次性 ${fmt(span.one_off)}；期间到手收入 ${fmt(span.income)}`);
+        lines.push(`- ${span.from} → ${span.to}（${span.days} 天）：花销 ${fmt(span.spend)}；期间到手收入 ${fmt(span.income)}`);
       }
       lines.push('');
-    }
-    const offs = sql.oneOffs.all().filter(item => daysBetween(item.day, now) <= 183);
-    if (offs.length) {
-      lines.push('## 一次性支出（近半年）', ...offs.map(item => `- ${item.day} ${item.item} ${fmt(item.amount)}${item.currency === 'AUD' ? ' AUD' : ''}`), '');
     }
     const slips = payslips().slice(-6).toReversed();
     if (slips.length) {
@@ -569,11 +474,6 @@ export function openStore(path) {
       lines.push(`## 信用卡账单分类（${lastMonth}）`, ...card.filter(row => row.month === lastMonth)
         .map(row => `- ${row.category}：${fmt(row.amount)}${row.currency === 'AUD' ? ' AUD' : ''}（${row.count} 笔）`), '');
     }
-    for (const note of sql.notes.all()) lines.push(`## ${note.title}（${LABELS[note.label]}）`, note.body, '');
-    const open = todos().filter(todo => !todo.done);
-    if (open.length) {
-      lines.push('## 待办', ...open.map((todo, index) => `${index + 1}. ${todo.priority ? '**' : ''}${todo.title}${todo.priority ? '**' : ''}${todo.due ? `（${todo.due}${todo.repeat ? ' 起' + REPEATS[todo.repeat] : ''}）` : ''}`), '');
-    }
     return lines.join('\n');
   }
 
@@ -581,11 +481,8 @@ export function openStore(path) {
     db, transaction, settings, saveSettings, accounts, createAccount, updateAccount, balanceAsOf,
     saveSnapshot, snapshots, deleteSnapshot: id => sql.deleteSnapshot.run(id),
     payslipCheck, savePayslip, payslips, deletePayslip: id => sql.deletePayslip.run(id),
-    addOneOff, deleteOneOff: id => sql.deleteOneOff.run(id), oneOffs: () => sql.oneOffs.all(),
     cardDuplicates, addCardItems,
-    todos, addTodo, updateTodo, deleteTodo: id => sql.deleteTodo.run(id),
-    notes: () => sql.notes.all(), saveNote, deleteNote: id => sql.deleteNote.run(id),
-    createDoc, updateDoc, getDoc, docs, deleteDoc: id => sql.deleteDoc.run(id), file: id => sql.file.get(id),
+    createDoc, updateDoc, getDoc, docs, deleteDoc: id => sql.deleteDoc.run(id),
     periods, dashboard, details, contextPack,
   };
 }

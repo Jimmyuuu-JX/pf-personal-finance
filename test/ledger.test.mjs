@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { readdirSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
@@ -22,7 +23,11 @@ function run(args, env, input) {
     env: { ...process.env, ...env },
     stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
-  if (input) child.stdin.end(input);
+  if (input) {
+    // 子进程可能不读完输入就退出（如恢复到非空目录被拒），结果以退出码为准。
+    child.stdin.on('error', () => {});
+    child.stdin.end(input);
+  }
   return child;
 }
 
@@ -142,7 +147,8 @@ test('扔进来识别、确认入账、去重、上下文包、备份恢复', { 
     assert.equal(ai.seen[0].auth, 'Bearer test-key');
     assert.equal(ai.seen[0].model, 'vision-test');
     assert.equal(ai.seen[0].images, 1);
-    assert.deepEqual(doc.result.actions.map(action => action.type), ['balances', 'payslip', 'card_bill', 'todo']);
+    assert.equal(doc.images, 1);
+    assert.deepEqual(doc.result.actions.map(action => action.type), ['balances', 'payslip', 'card_bill']);
     const [balances, payslip, bill] = doc.result.actions;
     assert.equal(balances.items[0].amount, '30000.00');
     assert.equal(balances.items[0].previous, '20000.00');
@@ -155,21 +161,29 @@ test('扔进来识别、确认入账、去重、上下文包、备份恢复', { 
     payslip.net = '16650';
     const confirmed = await post('/api/docs/confirm', { id: doc.id, actions: doc.result.actions });
     assert.equal(confirmed.status, 200, JSON.stringify(confirmed.json));
-    assert.equal(confirmed.json.done.length, 4);
+    assert.equal(confirmed.json.done.length, 3);
     assert.equal((await post('/api/docs/confirm', { id: doc.id, actions: [] })).status, 400);
 
     const more = await get('/api/more');
     const card = more.accounts.find(account => account.name === '招行信用卡');
     assert.equal(card.kind, 'card');
     assert.equal(card.balance, -120000);
-    assert.equal(more.todos.length, 1);
+    for (const removed of ['/api/todos', '/api/notes', '/api/one-offs']) {
+      assert.equal((await post(removed, { title: '已去掉', item: '已去掉', amount: '1' })).status, 404, removed);
+    }
 
     const dashboard = await get('/api/dashboard');
     assert.equal(dashboard.emergency.current, 3000000 - 120000);
+    const { latest } = dashboard;
+    assert.equal(latest.emergency + latest.invest + latest.receivable + latest.aud_cny, latest.net);
+    assert.equal(latest.invest, 100000);
+    assert.equal(latest.aud_cny, 46000);
+    assert.equal(dashboard.payslip.difference, 1000);
+    assert.equal(dashboard.last_period.income, 1665000);
+    assert.equal(dashboard.spending.total, dashboard.last_period.spend);
     const details = await get('/api/details');
     assert.equal(details.payslips[0].tax, 36000);
     assert.equal(details.payslips[0].net - details.payslips[0].expected_net, 1000);
-    assert.deepEqual(details.one_offs.map(item => [item.item, item.amount]), [['冰箱', 300000]]);
     assert.equal(details.card.reduce((sum, row) => sum + row.amount, 0), 308850);
 
     const again = await post('/api/inbox', { text: '同一份账单' });
@@ -184,26 +198,40 @@ test('扔进来识别、确认入账、去重、上下文包、备份恢复', { 
     const repeat = await post('/api/docs/confirm', { id: doc.id, actions: [repeatBill] });
     assert.match(repeat.json.done[0], /跳过重复 2 笔/);
 
-    const broken = await post('/api/inbox', { text: '坏掉的' });
-    for (let i = 0; i < 50; i += 1) {
-      doc = await get('/api/docs/' + broken.json.id);
-      if (doc.status !== 'processing') break;
-      await new Promise(r => setTimeout(r, 100));
-    }
+    const broken = await post('/api/inbox', { text: '坏掉的', images: [{ mime: 'image/png', data: png }] });
+    const settle = async id => {
+      for (let i = 0; i < 50; i += 1) {
+        doc = await get('/api/docs/' + id);
+        if (doc.status !== 'processing') return;
+        await new Promise(r => setTimeout(r, 100));
+      }
+    };
+    await settle(broken.json.id);
     assert.equal(doc.status, 'failed');
+    // 图片不保存：不带原图重新识别会被拒，页面把原图再传一次才行。
+    assert.equal((await post('/api/docs/retry', { id: doc.id })).status, 400);
+    const calls = ai.seen.length;
+    assert.equal((await post('/api/docs/retry', { id: doc.id, images: [{ mime: 'image/png', data: png }] })).status, 200);
+    await settle(broken.json.id);
+    assert.equal(ai.seen.length, calls + 1);
+    assert.equal(ai.seen.at(-1).images, 1);
 
-    const image = await request(port, host, '/api/files/' + (await get('/api/docs/' + dropped.json.id)).files[0], { cookie });
-    assert.equal(image.raw.toString('base64'), png);
+    const pngBytes = Buffer.from(png, 'base64');
+    const holdsImage = raw => raw.includes(pngBytes) || raw.includes(png);
+    for (const name of readdirSync(join(dir, 'data')).filter(file => file.startsWith('ledger.sqlite'))) {
+      assert.equal(holdsImage(await readFile(join(dir, 'data', name))), false, name + ' 里不该有图片');
+    }
 
     const context = (await get('/api/context')).text;
     assert.match(context, /招行信用卡/);
-    assert.match(context, /冰箱/);
-    assert.match(context, /核对冰箱发票/);
+    assert.match(context, /信用卡账单分类/);
+    assert.doesNotMatch(context, /待办|核对冰箱发票|一次性/);
 
     const backup = run(['backup.mjs', '--stdout'], env);
     const chunks = [];
     backup.stdout.on('data', part => chunks.push(part));
     assert.deepEqual(await once(backup, 'exit'), [0, null]);
+    assert.equal(holdsImage(Buffer.concat(chunks)), false, '备份里不该有图片');
     await stop(server);
     const restoreEnv = { ...env, LEDGER_DATA_DIR: join(dir, 'restored') };
     assert.deepEqual(await once(run(['restore.mjs'], restoreEnv, Buffer.concat(chunks)), 'exit'), [0, null]);
