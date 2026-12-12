@@ -76,6 +76,23 @@ location / {
 docker compose run --rm --no-deps -v "$PWD/private:/private:ro" ledger node import-seed.mjs /private/seed.json
 ```
 
+## GitHub 自动发布
+
+推送到 `main` 后，GitHub Actions 跑完测试才通过 SSH 请求发布该提交。腾讯云从 GitHub 拉取同一个提交，在单独的目录构建镜像。账本继续使用现有 `.env` 和 `pf-personal-finance_ledger-data` 数据卷，原有 Nginx 转发和 HTTPS 地址保持固定。
+
+首次启用需要在已有账本的腾讯云服务器上配置一次。
+
+1. 单独生成一把 Ed25519 发布密钥。从已复核版本取出 `ops/` 的两个脚本，将公钥上传到服务器。以现有部署用户运行安装脚本，将参数替换为站点目录、HTTPS 域名和上传的公钥路径：
+
+   ```sh
+   bash ops/install-deploy-key.sh /home/ubuntu/pf-personal-finance finance.jimmyuuu.com /tmp/ledger-actions.pub
+   ```
+
+2. 在 GitHub 仓库的 `production` 环境中配置 `TENCENT_HOST`、`TENCENT_USER`、`TENCENT_DEPLOY_KEY` 和 `TENCENT_KNOWN_HOSTS`。发布私钥放在 GitHub Secret 中，主机公钥使用已核验的 SSH 记录。环境只允许 `main` 部署。
+3. 在 Actions 手动运行一次 `Deploy ledger to Tencent Cloud`，确认发布日志里的提交与线上运行版本一致。后续推送到 `main` 会自动发布。
+
+发布前会在服务器 `.deploy/pre-release.sqlite` 保留一份备份。新容器启动后检查运行的镜像、数据卷和 HTTPS 登录保护。检查失败会重启上一版容器，回退过程沿用原数据卷。
+
 ## 备份和搬家
 
 服务每天自动在数据卷的 `backups/` 里存一份 SQLite 备份，保留最近 14 天（`LEDGER_BACKUP_DAYS` 可改）。它和账本在同一块盘上，防误操作，不防丢机器，所以还要定期拿一份到别处：

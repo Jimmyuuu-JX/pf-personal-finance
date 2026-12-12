@@ -1,0 +1,67 @@
+name: Deploy ledger to Tencent Cloud
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ledger-production
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Install OCR for integration tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-chi-sim
+      - name: Verify ledger and release scripts
+        run: |
+          bash -n ops/deploy-from-github.sh
+          bash -n ops/install-deploy-key.sh
+          npm test
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: production
+    permissions: {}
+    env:
+      DEPLOY_HOST: ${{ secrets.TENCENT_HOST }}
+      DEPLOY_USER: ${{ secrets.TENCENT_USER }}
+      DEPLOY_KEY: ${{ secrets.TENCENT_DEPLOY_KEY }}
+      KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
+    steps:
+      - name: Release verified commit
+        run: |
+          set -euo pipefail
+          : "${DEPLOY_HOST:?Missing deployment host}"
+          : "${DEPLOY_USER:?Missing deployment account}"
+          : "${DEPLOY_KEY:?Missing deployment key}"
+          : "${KNOWN_HOSTS:?Missing verified host key}"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          umask 077
+          ssh_state=$(mktemp -d "$RUNNER_TEMP/ledger-ssh.XXXXXXXX")
+          trap 'rm -rf -- "$ssh_state"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$ssh_state/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$ssh_state/known_hosts"
+          ssh -nT -i "$ssh_state/key" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$ssh_state/known_hosts" \
+            -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+            -l "$DEPLOY_USER" -- "$DEPLOY_HOST" "deploy $GITHUB_SHA"
